@@ -47,24 +47,26 @@ days_to_include = nothing # `nothing` = all days. E.g. 1:5 for a quick debug run
 
 max_iterations = 1000 # stop after this number of Benders iterations
 relative_gap_tolerance = 1e-4  # stop when (UB - LB) / |UB| <= tolerance
-time_limit_seconds = Inf # stop the Benders loop after this elapsed (wall-clock) time (checked once per iteration)
+time_limit_seconds = Inf # stop the Benders loop after this wall-clock time (checked once per iteration)
 theta_lower_bound = 0.0 # valid lower bound for θ_ω: all operational costs in the data are ≥ 0 and flows are ≥ 0
 
 
 mutable struct BendersSubproblem # each subproblem has this structure, which is iteratively modified
-    info::NamedTuple  # id, milestone_year, scenario, day, timesteps, probability (from function get_subproblem_infos)
-    model::JuMP.Model                                        # the JuMP model built by TEM for this (scenario, day)
-    first_stage_vars::Dict{Tuple{String,Int},JuMP.VariableRef} # (asset, milestone_year) => investment variable in the SP (fixed to x̂)
-    flow_indices::DataFrame                                  # TEM var_flow table (without solution), to save the flows
-    flow_vars::Vector{JuMP.VariableRef}                      # flow variables, in the order of flow_indices
-    build_time::Float64
-    objective_value::Float64                                 # Q_ω(x̂) of the last solve
-    gradient::Dict{Tuple{String,Int},Float64}                # g_ω(x̂) of the last solve
-    last_elapsed_time::Float64                                  # elapsed time of the last TEM.solve_model call
-    last_solver_time::Float64                                # time reported by the solver for the last solve
-    total_elapsed_time::Float64                                 # summed over all the solves
+    # unchanged throughout the process
+    info::NamedTuple # id, milestone_year, scenario, day, timesteps, probability (from function get_subproblem_infos)
+    model::JuMP.Model # the JuMP model built by TEM for this (scenario, day) and resolved at every iteration
+    first_stage_vars::Dict{Tuple{String,Int},JuMP.VariableRef} # (asset, milestone_year) => investment variable in the SP (fixed every iter)
+    flow_indices::DataFrame # TEM var_flow table (without solution), to save the flows --> id,from_asset,to_asset,milestone_year,rep_period,capacity_coefficient,conversion_coefficient,storage_coefficient,time_block_start,time_block_end,solution
+    flow_vars::Vector{JuMP.VariableRef} # flow variables references, in the order of flow_indices
+    build_time::Float64 # time to build this subproblem
+    # changed every iteration
+    objective_value::Float64 # Q_ω(x̂) of the last solve, used for upper bound and cuts
+    gradient::Dict{Tuple{String,Int},Float64} # g_ω(x̂) of the last solve (dual of the fixing constraint)
+    last_elapsed_time::Float64 # elapsed time of the last TEM.solve_model call (including solver + passing changes)
+    last_solver_time::Float64 # time reported by the solver for the last solve
+    total_elapsed_time::Float64 # summed over all the solves
     total_solver_time::Float64
-    num_solves::Int
+    num_solves::Int # how many times we solved this problem
 end
 
 # First-stage objective terms that TEM puts in every model. They are removed from the SP objective,
@@ -80,7 +82,7 @@ const FIRST_STAGE_OBJECTIVE_TERMS = [
 ]
 
 # First-stage variables that TEM can create but that the current master problem does not have.
-# If one of them is non-empty for the input data, the master problem must be extended.
+# If one of them is non-empty for the input data, the master problem must be extended. But right now we do not worry about them.
 const UNSUPPORTED_FIRST_STAGE_VARIABLES = [
     :assets_investment_energy,
     :flows_investment,
@@ -232,7 +234,7 @@ function solve_subproblem!(subproblem::BendersSubproblem, x_hat)
     end
 
     model = subproblem.model
-    elapsed_time = @elapsed TEM.solve_model(model)     # TEM's solve function for a JuMP model
+    wall_time = @elapsed TEM.solve_model(model)     # TEM's solve function for a JuMP model
     if !JuMP.is_solved_and_feasible(model; dual=true)
         # With the loss-of-load asset (ens) every SP is feasible for any x (complete recourse),
         # so feasibility cuts are not implemented
@@ -245,9 +247,9 @@ function solve_subproblem!(subproblem::BendersSubproblem, x_hat)
         subproblem.gradient[key] = JuMP.dual(JuMP.FixRef(var))
     end
 
-    subproblem.last_elapsed_time = elapsed_time
+    subproblem.last_wall_time = wall_time
     subproblem.last_solver_time = JuMP.solve_time(model)
-    subproblem.total_elapsed_time += elapsed_time
+    subproblem.total_wall_time += wall_time
     subproblem.total_solver_time += subproblem.last_solver_time
     subproblem.num_solves += 1
     return subproblem.objective_value
@@ -500,7 +502,7 @@ function run_benders!(master, subproblems; max_iterations, relative_gap_toleranc
     history = DataFrame()
     cuts = DataFrame()
     time_master = 0.0
-    time_subproblems_elapsed = 0.0
+    time_subproblems_wall = 0.0
     start_time = time()
 
     while iteration < max_iterations
@@ -511,8 +513,8 @@ function run_benders!(master, subproblems; max_iterations, relative_gap_toleranc
         time_sp = @elapsed for subproblem in subproblems
             solve_subproblem!(subproblem, x_hat)
         end
-        time_subproblems_elapsed += time_sp
-        sp_elapsed_times = [sp.last_elapsed_time for sp in subproblems]
+        time_subproblems_wall += time_sp
+        sp_wall_times = [sp.last_wall_time for sp in subproblems]
         sp_solver_times = [sp.last_solver_time for sp in subproblems]
 
         # 2. Upper bound
@@ -571,10 +573,10 @@ function run_benders!(master, subproblems; max_iterations, relative_gap_toleranc
             "master_expected_operational_cost" => JuMP.value(master.expected_operational_cost),
             "time_master" => time_mp,
             "master_solver_time" => JuMP.solve_time(master.model),
-            "time_subproblems_elapsed" => time_sp,
+            "time_subproblems_wall" => time_sp,
             "time_subproblems_solver_sum" => sum(sp_solver_times),
-            "time_subproblem_mean" => sum(sp_elapsed_times) / length(sp_elapsed_times),
-            "time_subproblem_max" => maximum(sp_elapsed_times),
+            "time_subproblem_mean" => sum(sp_wall_times) / length(sp_wall_times),
+            "time_subproblem_max" => maximum(sp_wall_times),
             "time_iteration" => time() - iteration_start,
             "time_cumulative" => elapsed,
             "cuts_added" => length(subproblems),
@@ -617,7 +619,7 @@ function run_benders!(master, subproblems; max_iterations, relative_gap_toleranc
         history,
         cuts,
         time_master,
-        time_subproblems_elapsed,
+        time_subproblems_wall,
         time_loop=time() - start_time,
     )
 end
@@ -646,9 +648,9 @@ results_df = DataFrame(;
     time_to_build_master=Float64[],
     time_benders_loop=Float64[],
     time_master_total=Float64[],
-    time_subproblems_total_elapsed=Float64[],
+    time_subproblems_total_wall=Float64[],
     time_subproblems_total_solver=Float64[],
-    time_subproblem_mean=Float64[],        # mean elapsed time of one SP solve
+    time_subproblem_mean=Float64[],        # mean wall time of one SP solve
     time_subproblem_max=Float64[],
     time_final_evaluation=Float64[],       # re-solve of the SPs at the best point
     time_to_save=Float64[],
@@ -769,7 +771,7 @@ function main()
                     operational_cost=sp.objective_value,
                     build_time=sp.build_time,
                     num_solves=sp.num_solves,
-                    total_elapsed_time=sp.total_elapsed_time,
+                    total_wall_time=sp.total_wall_time,
                     total_solver_time=sp.total_solver_time,
                     num_variables=JuMP.num_variables(model),
                     num_constraints=JuMP.num_constraints(model; count_variable_in_set_constraints=false),
@@ -794,7 +796,7 @@ function main()
 
         sp_num_variables = [JuMP.num_variables(sp.model) for sp in subproblems]
         sp_num_constraints = [JuMP.num_constraints(sp.model; count_variable_in_set_constraints=false) for sp in subproblems]
-        sp_elapsed_times_all = [sp.total_elapsed_time / sp.num_solves for sp in subproblems]
+        sp_wall_times_all = [sp.total_wall_time / sp.num_solves for sp in subproblems]
 
         push!(results_df, (
             base_name=base_name,
@@ -817,9 +819,9 @@ function main()
             time_to_build_master=time_to_build_master,
             time_benders_loop=result.time_loop,
             time_master_total=result.time_master,
-            time_subproblems_total_elapsed=result.time_subproblems_elapsed,
+            time_subproblems_total_wall=result.time_subproblems_wall,
             time_subproblems_total_solver=sum(result.history.time_subproblems_solver_sum),
-            time_subproblem_mean=sum(sp_elapsed_times_all) / length(sp_elapsed_times_all),
+            time_subproblem_mean=sum(sp_wall_times_all) / length(sp_wall_times_all),
             time_subproblem_max=maximum(result.history.time_subproblem_max),
             time_final_evaluation=time_final_evaluation,
             time_to_save=time_to_save,
