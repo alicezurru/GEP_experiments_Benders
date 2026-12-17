@@ -1,0 +1,2 @@
+base_name,rp,solver,time_to_cluster,time_to_read,time_to_create,time_to_solve,time_to_save,objective_value,termination_status,num_constraints,num_variables,num_loss_of_load_e_demand,loss_of_load_e_demand,num_loss_of_load_h2_demand,loss_of_load_h2_demand,spillage,water_borrowed
+0_HourlyBenchmark,1,Gurobi,0.1514688,1.4462968,8.2118312,10.0074815,1.2750326,485.3751884726448,OPTIMAL,289080,236526,3,0.4651700355376761,0,0.0,0.0,0.0
