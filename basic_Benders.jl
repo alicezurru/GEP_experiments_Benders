@@ -47,7 +47,7 @@ days_to_include = nothing # `nothing` = all days. E.g. 1:5 for a quick debug run
 
 max_iterations = 1000 # stop after this number of Benders iterations
 relative_gap_tolerance = 1e-4  # stop when (UB - LB) / |UB| <= tolerance
-time_limit_seconds = Inf # stop the Benders loop after this wall-clock time (checked once per iteration)
+time_limit_seconds = Inf # stop the Benders loop after this elapsed time (checked once per iteration)
 theta_lower_bound = 0.0 # valid lower bound for θ_ω: all operational costs in the data are ≥ 0 and flows are ≥ 0
 
 
@@ -55,7 +55,7 @@ mutable struct BendersSubproblem # each subproblem has this structure, which is 
     # unchanged throughout the process
     info::NamedTuple # id, milestone_year, scenario, day, timesteps, probability (from function get_subproblem_infos)
     model::JuMP.Model # the JuMP model built by TEM for this (scenario, day) and resolved at every iteration
-    first_stage_vars::Dict{Tuple{String,Int},JuMP.VariableRef} # (asset, milestone_year) => investment variable in the SP (fixed every iter)
+    first_stage_vars::Dict{Tuple{String,Int},JuMP.VariableRef} # (asset, milestone_year) => investment variable in the SP
     flow_indices::DataFrame # TEM var_flow table (without solution), to save the flows --> id,from_asset,to_asset,milestone_year,rep_period,capacity_coefficient,conversion_coefficient,storage_coefficient,time_block_start,time_block_end,solution
     flow_vars::Vector{JuMP.VariableRef} # flow variables references, in the order of flow_indices
     build_time::Float64 # time to build this subproblem
@@ -91,28 +91,6 @@ const UNSUPPORTED_FIRST_STAGE_VARIABLES = [
     :flows_decommission,
 ]
 
-"""
-    create_raw_data_file(input_data_path)
-
-Reads the input CSV files ONCE into a temporary DuckDB database file, without any processing.
-Every subproblem then copies its tables from this file (`ATTACH`) instead of parsing the CSVs again.
-Copying inside DuckDB keeps exactly the column types inferred from the CSVs (also for empty tables).
-Returns `(; file, tables)`: the path of the file and the names of its tables.
-"""
-function create_raw_data_file(input_data_path)
-    file = tempname() * ".duckdb"
-    connection = DuckDB.DBInterface.connect(DuckDB.DB)  # in-memory
-    TIO.read_csv_folder(connection, input_data_path)
-    tables = [String(row.table_name) for row in DuckDB.query(connection, "SELECT table_name FROM duckdb_tables()")]
-    # Write the tables to the file through ATTACH/DETACH: DETACH releases the file
-    # (closing a Julia DuckDB connection does not, and Windows would keep the file locked)
-    DuckDB.query(connection, "ATTACH '$(replace(file, "'" => "''"))' AS raw_file")
-    for table in tables
-        DuckDB.query(connection, "CREATE TABLE raw_file.$table AS FROM main.$table")
-    end
-    DuckDB.query(connection, "DETACH raw_file")
-    return (; file, tables)
-end
 
 """
     create_subproblem(raw_data, info, optimizer, optimizer_parameters)
@@ -125,14 +103,11 @@ Builds the TEM model of one day of one scenario:
 4. keep only the JuMP model (and the variables we need) and close the DuckDB database of the SP.
 The investment variables stay in the model: they are fixed to x̂ before each solve.
 
-Why step 4: keeping 1000+ full TEM EnergyProblems alive (DuckDB database + query results) makes
-Julia's garbage collector slower and slower, so every new SP takes longer to build
-(measured: 1 s -> 7 s per SP after 80 SPs). With only the JuMP model kept, it stays at ~0.9 s.
 """
 function create_subproblem(raw_data, info, optimizer, optimizer_parameters)
-    local model, first_stage_vars, flow_indices, flow_vars
+    # local model, first_stage_vars, flow_indices, flow_vars
     build_time = @elapsed begin
-        # Each SP needs its own database, because TEM creates its internal tables in it
+        # Each SP needs its own database, because TEM creates its tables in it
         connection = DuckDB.DBInterface.connect(DuckDB.DB)
         DuckDB.query(connection, "ATTACH '$(replace(raw_data.file, "'" => "''"))' AS raw (READ_ONLY)")
         for table in raw_data.tables
@@ -174,7 +149,7 @@ function create_subproblem(raw_data, info, optimizer, optimizer_parameters)
         @assert lambda == 0 "Risk aversion (lambda > 0) is not supported by this decomposition"
 
         # Let TEM build the model
-        local energy_problem = TEM.EnergyProblem(connection; show_log=false)
+        energy_problem = TEM.EnergyProblem(connection; show_log=false)
         TEM.create_model!(
             energy_problem;
             optimizer=optimizer,
@@ -230,44 +205,33 @@ Fixes the investments to x̂, solves the SP with TEM and stores Q_ω(x̂) and it
 """
 function solve_subproblem!(subproblem::BendersSubproblem, x_hat)
     for (key, var) in subproblem.first_stage_vars
-        JuMP.fix(var, x_hat[key]; force=true)       # force=true removes the bounds of the investment variable
+        JuMP.fix(var, x_hat[key]; force=true)  # fixing the first stage vars
     end
 
     model = subproblem.model
-    wall_time = @elapsed TEM.solve_model(model)     # TEM's solve function for a JuMP model
+    elapsed_time = @elapsed TEM.solve_model(model) 
     if !JuMP.is_solved_and_feasible(model; dual=true)
-        # With the loss-of-load asset (ens) every SP is feasible for any x (complete recourse),
+        # With the loss-of-load asset (ens) every SP is feasible for any x,
         # so feasibility cuts are not implemented
         error("Subproblem $(subproblem.info) not solved to optimality: $(JuMP.termination_status(model))")
     end
 
     subproblem.objective_value = JuMP.objective_value(model)
-    # Minimization problem: dual of the fixing constraint "x == x̂" = ∂Q_ω/∂x̂ (a subgradient of Q_ω at x̂)
+    # dual of the fixing constraint "x == x̂" (a subgradient of Q_ω at x̂)
     for (key, var) in subproblem.first_stage_vars
         subproblem.gradient[key] = JuMP.dual(JuMP.FixRef(var))
     end
 
-    subproblem.last_wall_time = wall_time
+    subproblem.last_elapsed_time = elapsed_time
     subproblem.last_solver_time = JuMP.solve_time(model)
-    subproblem.total_wall_time += wall_time
+    subproblem.total_elapsed_time += elapsed_time
     subproblem.total_solver_time += subproblem.last_solver_time
     subproblem.num_solves += 1
     return subproblem.objective_value
 end
 
-# =============================================================================================
+
 # Master problem
-# =============================================================================================
-# Bounds of the investment variables, same as TEM (`_find_var_lower_bound` / `_find_var_upper_bound`):
-# the limits are given in MW and the variables are in units (MW / capacity)
-function investment_lower_bound(limit, capacity, integer)
-    (capacity == 0 || ismissing(limit)) && return 0.0
-    return integer ? ceil(limit / capacity) : limit / capacity
-end
-function investment_upper_bound(limit, capacity, integer)
-    (capacity == 0 || ismissing(limit)) && return Inf
-    return integer ? floor(limit / capacity) : limit / capacity
-end
 
 """
     build_master_problem(connection, subproblem_infos; optimizer, optimizer_parameters, theta_lower_bound)
@@ -291,125 +255,47 @@ function build_master_problem(
     optimizer_parameters,
     theta_lower_bound=0.0,
 )
-    model = JuMP.Model(JuMP.optimizer_with_attributes(optimizer, optimizer_parameters...))
+    model = JuMP.Model(JuMP.optimizer_with_attributes(optimizer, optimizer_parameters...)) # create empty model
 
-    # --- Model parameters (TEM `get_model_parameters`) -------------------------------------------
-    model_parameters = only(DuckDB.query(connection, "SELECT * FROM model_parameters"))
-    social_rate = Float64(model_parameters.discount_rate)
-    end_of_horizon = Int(only(DuckDB.query(connection, "SELECT MAX(milestone_year) AS y FROM rep_periods_data")).y)
-    discount_year = if ismissing(model_parameters.discount_year)
-        Int(only(DuckDB.query(connection, "SELECT MIN(milestone_year) AS y FROM rep_periods_data")).y)
-    else
-        Int(model_parameters.discount_year)
-    end
+    # First stage, built with the TEM functions (so variables and costs are the same as in TEM)
+    # Functions starting with `_` are internal to TEM: check them again if the TEM version changes
+    n_not_aggregated = only(DuckDB.query(connection, "SELECT COUNT(*) AS n FROM asset WHERE vintage_method != 'aggregated'")).n
+    @assert n_not_aggregated == 0 "Only the aggregated vintage method is supported"
 
-    # --- Investment variables (TEM `var_assets_investment`) --------------------------------------
-    investment_data = DataFrame(DuckDB.query(
-        connection,
-        "SELECT
-            asset.asset,
-            asset_milestone.milestone_year,
-            asset.capacity,
-            asset.investment_integer,
-            asset.discount_rate,
-            asset.economic_lifetime,
-            asset.vintage_method,
-            asset_commission.investment_cost,
-            asset_commission.investment_min_limit,
-            asset_commission.investment_max_limit
-        FROM asset_milestone
-        LEFT JOIN asset ON asset.asset = asset_milestone.asset
-        LEFT JOIN asset_commission
-            ON asset_commission.asset = asset_milestone.asset
-            AND asset_commission.commission_year = asset_milestone.milestone_year
-        WHERE asset_milestone.investable = true
-            AND asset.type != 'consumer'
-        ORDER BY asset.asset, asset_milestone.milestone_year",
-    ))
-    @assert all(investment_data.vintage_method .== "aggregated") "Only the aggregated vintage method is supported"
+    # Investment variables, with the TEM bounds and integrality: 
+    # these are called in structures.jl when creating the model in TEM
+    TEM.create_internal_tables!(connection)
+    variables = TEM.compute_variables_indices(connection) # creates the tables var_assets_investment, ...
+    # in structures.jl then they create the constraints, we would need it if we had investment groups or min/max availability units, but we do not for now so we do not need to call it
+    # in the same way we do not need to call prepare_profiles_strucure as we do not have profiles in the Master
 
-    x = Dict{Tuple{String,Int},JuMP.VariableRef}()
-    investment_cost = JuMP.AffExpr(0.0)
-    for row in eachrow(investment_data)
-        key = (String(row.asset), Int(row.milestone_year))
-        var = JuMP.@variable(
-            model,
-            lower_bound = investment_lower_bound(row.investment_min_limit, row.capacity, row.investment_integer),
-            integer = row.investment_integer,
-            base_name = "assets_investment[$(key[1]),$(key[2])]",
-        )
-        upper_bound = investment_upper_bound(row.investment_max_limit, row.capacity, row.investment_integer)
-        isfinite(upper_bound) && JuMP.set_upper_bound(var, upper_bound)
-        x[key] = var
+    # these are called in create-model.jl together with a lot of other functions to create variables, but we do not need them yet here
+    TEM.add_investment_variables!(model, variables)
+    TEM.add_decommission_variables!(model, variables) # none for this data, but needed by the next function
 
-        # Investment cost weight, as in TEM `_investment_discount_sql`:
-        # annualized cost over the economic lifetime, minus the salvage value of the years after the end of the horizon
-        cost = Float64(row.investment_cost)
-        r = Float64(row.discount_rate)
-        lifetime = Int(row.economic_lifetime)
-        year = key[2]
-        investment_year_discount = 1 / (1 + social_rate)^(year - discount_year)
-        annualized_cost = r == 0 ? cost / lifetime : r / (1 - 1 / (1 + r)^lifetime) * cost
-        salvage_value = if year + lifetime <= end_of_horizon + 1
-            0.0
-        elseif r == 0
-            annualized_cost * (year + lifetime - end_of_horizon - 1)
-        else
-            -annualized_cost * ((1 / (1 + r))^(year + lifetime - end_of_horizon - 1) - 1) / r
-        end
-        weight_for_asset_investment_discount = cost == 0 ? 0.0 : investment_year_discount * (1 + r - salvage_value / cost)
+    # available units = initial units + investments still within their technical lifetime
+    expressions = Dict{Symbol,TEM.TulipaExpression}() # Dict where TEM stores formulas built from variables 
+    TEM.create_multi_year_expressions!(connection, model, variables, expressions) # fills the expressions Dict with the available units
+    # we do not call add_expressions_to_constraints!, add_storage_expressions! because again it's for operational vars and storage
 
-        # assets_investment_cost = Σ weight * investment_cost * capacity * x
-        JuMP.add_to_expression!(investment_cost, weight_for_asset_investment_discount * cost * row.capacity, var)
-    end
+    # discount factors, annuities and salvage values (TEM table t_objective_assets)
+    TEM.prepare_objective_tables!(connection, TEM.get_model_parameters(connection))
 
-    # --- Fixed cost (TEM `assets_fixed_cost_aggregated_vintage_method`) --------------------------
-    # weight_for_operation_discounts[a, y] = Σ_{t = y}^{next milestone year - 1} 1 / (1 + social_rate)^(t - discount_year)
-    milestone_years = Dict{String,Vector{Int}}()
-    for row in DuckDB.query(connection, "SELECT asset, milestone_year FROM asset_milestone ORDER BY asset, milestone_year")
-        push!(get!(milestone_years, String(row.asset), Int[]), Int(row.milestone_year))
-    end
-    function weight_for_operation_discounts(asset, year)
-        years = milestone_years[asset]
-        position = findfirst(==(year), years)
-        next_year = position < length(years) ? years[position+1] : year + 1
-        return sum(1 / (1 + social_rate)^(t - discount_year) for t in year:(next_year-1))
-    end
+    # the two cost terms. TEM also writes their names in the table obj_breakdown, so it must exist. now we take them from add_objective! in objectives/create.jl where there are all the other costs also that are not needed here
+    DuckDB.query(connection, "CREATE OR REPLACE TABLE obj_breakdown (name VARCHAR, value FLOAT8)")
+    tem_objective = JuMP.AffExpr(0.0)   # TEM adds each term here too, but we use the two named expressions below
+    TEM._add_assets_investment_cost!(connection, model, variables, tem_objective)
+    TEM._add_assets_fixed_cost_aggregated_vintage_method!(connection, model, expressions, tem_objective) # we are not considering also compact
+    investment_cost = model[:assets_investment_cost]
+    fixed_cost = model[:assets_fixed_cost_aggregated_vintage_method]
 
-    # Available units = initial units + investments still within their technical lifetime
-    fixed_cost_data = DataFrame(DuckDB.query(
-        connection,
-        "SELECT
-            asset_both.asset,
-            asset_both.milestone_year,
-            asset_both.commission_year,
-            asset_both.initial_units,
-            asset.capacity,
-            asset.technical_lifetime,
-            asset_commission.fixed_cost
-        FROM asset_both
-        LEFT JOIN asset ON asset.asset = asset_both.asset
-        LEFT JOIN asset_commission
-            ON asset_commission.asset = asset_both.asset
-            AND asset_commission.commission_year = asset_both.commission_year
-        WHERE asset.vintage_method = 'aggregated'
-            AND asset.type IN ('producer', 'conversion', 'storage', 'consumer')
-        ORDER BY asset_both.asset, asset_both.milestone_year, asset_both.commission_year",
-    ))
-    fixed_cost = JuMP.AffExpr(0.0)
-    for row in eachrow(fixed_cost_data)
-        asset = String(row.asset)
-        year = Int(row.milestone_year)
-        coefficient = weight_for_operation_discounts(asset, year) * row.fixed_cost * row.capacity
-        JuMP.add_to_expression!(fixed_cost, coefficient * row.initial_units)        # existing units (constant)
-        for ((inv_asset, inv_year), var) in x                                        # invested units still alive
-            if inv_asset == asset && inv_year <= year <= inv_year + row.technical_lifetime - 1
-                JuMP.add_to_expression!(fixed_cost, coefficient, var)
-            end
-        end
-    end
+    # (asset, milestone_year) => investment variable
+    x = Dict{Tuple{String,Int},JuMP.VariableRef}(
+        (String(row.asset), Int(row.milestone_year)) => variables[:assets_investment].container[row.id]
+        for row in DuckDB.query(connection, "SELECT id, asset, milestone_year FROM var_assets_investment")
+    )
 
-    # --- Recourse: one θ per subproblem (multi-cut) ----------------------------------------------
+    # one θ per subproblem (multi-cut)
     theta = Dict{Int,JuMP.VariableRef}()
     for info in subproblem_infos
         theta[info.id] = JuMP.@variable(
@@ -438,71 +324,63 @@ function build_master_problem(
     )
 end
 
-"""
-    dummy_initialization(master)
 
-First trial point x̂¹, without solving the master: every investment at its lower bound (= 0 here).
-"""
-function dummy_initialization(master)
+function dummy_initialization(master) # every investment at its lower bound (= 0 here)
     return Dict(key => (JuMP.has_lower_bound(var) ? JuMP.lower_bound(var) : 0.0) for (key, var) in master.x)
 end
 
-"""
-    add_optimality_cut!(master, subproblem, x_hat)
 
-θ_ω ≥ Q_ω(x̂) + Σ_a g_ω,a (x_a - x̂_a)
-"""
-function add_optimality_cut!(master, subproblem::BendersSubproblem, x_hat)
+function add_optimality_cut!(master, subproblem::BendersSubproblem, x_hat) # θ_ω ≥ Q_ω(x̂) + Σ_a g_ω,a (x_a - x̂_a)
     constant = subproblem.objective_value
     right_hand_side = JuMP.AffExpr(0.0)
     for (key, g) in subproblem.gradient
-        constant -= g * x_hat[key]
-        JuMP.add_to_expression!(right_hand_side, g, master.x[key])
+        constant -= g * x_hat[key] # g_ω,a (- x̂_a)
+        JuMP.add_to_expression!(right_hand_side, g, master.x[key]) # g_ω,a x_a
     end
     JuMP.add_to_expression!(right_hand_side, constant)
     JuMP.@constraint(master.model, master.theta[subproblem.info.id] >= right_hand_side)
     return constant
 end
 
-# Value of a master expression (e.g. the first-stage cost) at a point x̂, without solving the master
+# value of a master expression (e.g. the first-stage cost) at a point x̂, without solving the master
 function evaluate_at(master, expression, x_hat)
     values = Dict(master.x[key] => value for (key, value) in x_hat)
     return JuMP.value(var -> values[var], expression)
 end
 evaluate_first_stage_cost(master, x_hat) = evaluate_at(master, master.first_stage_cost, x_hat)
 
-x_column_name(key) = "x_$(key[1])_$(key[2])"
+x_column_name(key) = "x_$(key[1])_$(key[2])" # it generates a string representing the name of a variable
 
-# =============================================================================================
+
 # Benders loop
-# =============================================================================================
+
 """
     run_benders!(master, subproblems; max_iterations, relative_gap_tolerance, time_limit_seconds)
 
 Iteration k:
-1. solve every SP at x̂ᵏ                       -> Q_ω(x̂ᵏ), g_ω(x̂ᵏ)
-2. UBᵏ = first-stage cost(x̂ᵏ) + Σ p_ω Q_ω(x̂ᵏ),  UB = min(UB, UBᵏ)
+1. solve every SP at x̂ᵏ -> Q_ω(x̂ᵏ), g_ω(x̂ᵏ)
+2. UBᵏ = first-stage cost(x̂ᵏ) + Σ p_ω Q_ω(x̂ᵏ), UB = min(UB, UBᵏ)
 3. add one cut per SP to the MP (multi-cut)
-4. solve the MP                                -> LB = MP objective, x̂ᵏ⁺¹
+4. solve the MP -> LB = MP objective, x̂ᵏ⁺¹, it always increases
 5. stop if (UB - LB) / |UB| <= tolerance
 """
 function run_benders!(master, subproblems; max_iterations, relative_gap_tolerance, time_limit_seconds)
-    keys_x = sort(collect(keys(master.x)))
+    keys_x = keys(master.x)
     x_hat = dummy_initialization(master)
-    previous_theta = nothing                     # θ values of the previous MP solution (to measure the cut violation)
+    previous_theta = nothing # θ values of the previous MP solution (to measure the cut violation)
 
     lower_bound = -Inf
     upper_bound = Inf
     gap = Inf
     x_best = copy(x_hat)
     best_iteration = 0
-    status = "max_iterations"
+    status = "max_iterations" # if the loop ends without changing it, that was the reason
     iteration = 0
 
-    history = DataFrame()
+    history = DataFrame() # to save results
     cuts = DataFrame()
     time_master = 0.0
-    time_subproblems_wall = 0.0
+    time_subproblems_elapsed = 0.0
     start_time = time()
 
     while iteration < max_iterations
@@ -513,8 +391,8 @@ function run_benders!(master, subproblems; max_iterations, relative_gap_toleranc
         time_sp = @elapsed for subproblem in subproblems
             solve_subproblem!(subproblem, x_hat)
         end
-        time_subproblems_wall += time_sp
-        sp_wall_times = [sp.last_wall_time for sp in subproblems]
+        time_subproblems_elapsed += time_sp
+        sp_elapsed_times = [sp.last_elapsed_time for sp in subproblems]
         sp_solver_times = [sp.last_solver_time for sp in subproblems]
 
         # 2. Upper bound
@@ -541,10 +419,10 @@ function run_benders!(master, subproblems; max_iterations, relative_gap_toleranc
                 "violation" => ismissing(theta_previous) ? missing : subproblem.objective_value - theta_previous,
                 "constant" => constant,
             )
-            for key in keys_x
+            for key in keys_x # 
                 cut_row["coef_"*x_column_name(key)] = get(subproblem.gradient, key, 0.0)
             end
-            push!(cuts, cut_row; cols=:union)
+            push!(cuts, cut_row; cols=:union) # adds the row, creating any columns that don't exist yet
         end
 
         # 4. Master problem
@@ -554,11 +432,11 @@ function run_benders!(master, subproblems; max_iterations, relative_gap_toleranc
             error("Master problem not solved to optimality: $(JuMP.termination_status(master.model))")
         end
         lower_bound = JuMP.objective_value(master.model)
-        x_next = Dict(key => JuMP.value(var) for (key, var) in master.x)
-        previous_theta = Dict(id => JuMP.value(var) for (id, var) in master.theta)
+        x_next = Dict(key => JuMP.value(var) for (key, var) in master.x) # next first stage vars for the SPs
+        previous_theta = Dict(id => JuMP.value(var) for (id, var) in master.theta) # kept for next violation
 
         # 5. Convergence
-        gap = (upper_bound - lower_bound) / max(abs(upper_bound), 1e-10)
+        gap = (upper_bound - lower_bound) / max(upper_bound, 1e-10)
         elapsed = time() - start_time
 
         history_row = Dict{String,Any}(
@@ -573,17 +451,17 @@ function run_benders!(master, subproblems; max_iterations, relative_gap_toleranc
             "master_expected_operational_cost" => JuMP.value(master.expected_operational_cost),
             "time_master" => time_mp,
             "master_solver_time" => JuMP.solve_time(master.model),
-            "time_subproblems_wall" => time_sp,
+            "time_subproblems_elapsed" => time_sp,
             "time_subproblems_solver_sum" => sum(sp_solver_times),
-            "time_subproblem_mean" => sum(sp_wall_times) / length(sp_wall_times),
-            "time_subproblem_max" => maximum(sp_wall_times),
+            "time_subproblem_mean" => sum(sp_elapsed_times) / length(sp_elapsed_times),
+            "time_subproblem_max" => maximum(sp_elapsed_times),
             "time_iteration" => time() - iteration_start,
             "time_cumulative" => elapsed,
             "cuts_added" => length(subproblems),
             "master_num_constraints" => JuMP.num_constraints(master.model; count_variable_in_set_constraints=false),
         )
         for key in keys_x
-            history_row[x_column_name(key)] = x_hat[key]         # point at which the SPs were solved
+            history_row[x_column_name(key)] = x_hat[key] # point at which the SPs were solved
             history_row["next_"*x_column_name(key)] = x_next[key] # master solution
         end
         push!(history, history_row; cols=:union)
@@ -619,14 +497,15 @@ function run_benders!(master, subproblems; max_iterations, relative_gap_toleranc
         history,
         cuts,
         time_master,
-        time_subproblems_wall,
+        time_subproblems_elapsed,
         time_loop=time() - start_time,
     )
 end
 
-# =============================================================================================
+
 # Main
-# =============================================================================================
+# FROM HEREEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE
+
 results_df = DataFrame(;
     base_name=String[],
     solver=Symbol[],
@@ -648,9 +527,9 @@ results_df = DataFrame(;
     time_to_build_master=Float64[],
     time_benders_loop=Float64[],
     time_master_total=Float64[],
-    time_subproblems_total_wall=Float64[],
+    time_subproblems_total_elapsed=Float64[],
     time_subproblems_total_solver=Float64[],
-    time_subproblem_mean=Float64[],        # mean wall time of one SP solve
+    time_subproblem_mean=Float64[],        # mean elapsed time of one SP solve
     time_subproblem_max=Float64[],
     time_final_evaluation=Float64[],       # re-solve of the SPs at the best point
     time_to_save=Float64[],
@@ -771,7 +650,7 @@ function main()
                     operational_cost=sp.objective_value,
                     build_time=sp.build_time,
                     num_solves=sp.num_solves,
-                    total_wall_time=sp.total_wall_time,
+                    total_elapsed_time=sp.total_elapsed_time,
                     total_solver_time=sp.total_solver_time,
                     num_variables=JuMP.num_variables(model),
                     num_constraints=JuMP.num_constraints(model; count_variable_in_set_constraints=false),
@@ -796,7 +675,7 @@ function main()
 
         sp_num_variables = [JuMP.num_variables(sp.model) for sp in subproblems]
         sp_num_constraints = [JuMP.num_constraints(sp.model; count_variable_in_set_constraints=false) for sp in subproblems]
-        sp_wall_times_all = [sp.total_wall_time / sp.num_solves for sp in subproblems]
+        sp_elapsed_times_all = [sp.total_elapsed_time / sp.num_solves for sp in subproblems]
 
         push!(results_df, (
             base_name=base_name,
@@ -819,9 +698,9 @@ function main()
             time_to_build_master=time_to_build_master,
             time_benders_loop=result.time_loop,
             time_master_total=result.time_master,
-            time_subproblems_total_wall=result.time_subproblems_wall,
+            time_subproblems_total_elapsed=result.time_subproblems_elapsed,
             time_subproblems_total_solver=sum(result.history.time_subproblems_solver_sum),
-            time_subproblem_mean=sum(sp_wall_times_all) / length(sp_wall_times_all),
+            time_subproblem_mean=sum(sp_elapsed_times_all) / length(sp_elapsed_times_all),
             time_subproblem_max=maximum(result.history.time_subproblem_max),
             time_final_evaluation=time_final_evaluation,
             time_to_save=time_to_save,

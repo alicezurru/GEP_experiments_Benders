@@ -104,7 +104,20 @@ function get_subproblem_infos(connection; hours_per_subproblem, days_to_include)
 end
 
 
-
+function create_raw_data_file(input_data_path) # Reads the input CSV files ONCE into a temporary DuckDB database file, without any processing. Every subproblem then copies its tables from this file instead of parsing the CSVs again.
+    file = tempname() * ".duckdb" # temp name so separate runs never clash
+    connection = DuckDB.DBInterface.connect(DuckDB.DB)  # in-memory
+    TIO.read_csv_folder(connection, input_data_path)
+    tables = [String(row.table_name) for row in DuckDB.query(connection, "SELECT table_name FROM duckdb_tables()")] # list the names of the tables created
+    # Write the tables to the file through ATTACH/DETACH: DETACH releases the file
+    # (closing a Julia DuckDB connection does not, and Windows would keep the file locked)
+    DuckDB.query(connection, "ATTACH '$(replace(file, "'" => "''"))' AS raw_file") # replace(file, "'" => "''") is to be cautious, as SQL uses ' to mark where text starts and ends
+    for table in tables
+        DuckDB.query(connection, "CREATE TABLE raw_file.$table AS FROM main.$table")
+    end
+    DuckDB.query(connection, "DETACH raw_file")
+    return (; file, tables) # ; to create a Named tuple
+end # it was not enough to just close the connection after reading, as it did not release the database object that holds the file, but it is done later at the following garbage collector
 
 
 
