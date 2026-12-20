@@ -104,7 +104,7 @@ function get_subproblem_infos(connection; hours_per_subproblem, days_to_include)
 end
 
 
-function create_raw_data_file(input_data_path) # Reads the input CSV files ONCE into a temporary DuckDB database file, without any processing. Every subproblem then copies its tables from this file instead of parsing the CSVs again.
+function create_raw_data_file(input_data_path) # reads the input CSV files ONCE into a temporary DuckDB database file, without any processing. Every subproblem then copies its tables from this file instead of parsing the CSVs again.
     file = tempname() * ".duckdb" # temp name so separate runs never clash
     connection = DuckDB.DBInterface.connect(DuckDB.DB)  # in-memory
     TIO.read_csv_folder(connection, input_data_path)

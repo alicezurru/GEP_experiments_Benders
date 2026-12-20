@@ -37,6 +37,7 @@ using DataFrames
 
 input_data_path = "input_data/simplified/"   # the only data set supported by this master problem for now
 base_name = "Basic_Benders_MulticutDaily"          # name of the output folder (outputs/<base_name>/<solver>/)
+#base_name = "Benders_1day_simpl"
 
 solvers = [:Gurobi] # [:HiGHS, :Gurobi]
 
@@ -44,8 +45,10 @@ include("utils/functions.jl")
 
 hours_per_subproblem = 24 # one subproblem = one day of one scenario
 days_to_include = nothing # `nothing` = all days. E.g. 1:5 for a quick debug run (the MP then only sees these days)
+#days_to_include = 1:1
 
 max_iterations = 1000 # stop after this number of Benders iterations
+#max_iterations = 1
 relative_gap_tolerance = 1e-4  # stop when (UB - LB) / |UB| <= tolerance
 time_limit_seconds = Inf # stop the Benders loop after this elapsed time (checked once per iteration)
 theta_lower_bound = 0.0 # valid lower bound for θ_ω: all operational costs in the data are ≥ 0 and flows are ≥ 0
@@ -132,7 +135,7 @@ function create_subproblem(raw_data, info, optimizer, optimizer_parameters)
         end
         DuckDB.query(connection, "DETACH raw")
 
-        # Same pre-processing as the monolithic problem
+        # same pre-processing as the monolithic problem
         TC.transform_wide_to_long!(
             connection,
             "profiles_wide",
@@ -143,18 +146,15 @@ function create_subproblem(raw_data, info, optimizer, optimizer_parameters)
         TC.dummy_cluster!(connection; layout=layout)    # 1 representative period = the whole day, weight 1
         TEM.populate_with_defaults!(connection)
         DuckDB.query(connection, "UPDATE asset SET use_inter_period_constraints = false") # as in the monolithic problem
-
-        # A risk-averse objective (CVaR) couples the scenarios: it cannot be decomposed per day
-        lambda = only(DuckDB.query(connection, "SELECT risk_aversion_weight_lambda AS l FROM model_parameters")).l
-        @assert lambda == 0 "Risk aversion (lambda > 0) is not supported by this decomposition"
-
-        # Let TEM build the model
+        
+        # let TEM build the model
         energy_problem = TEM.EnergyProblem(connection; show_log=false)
         TEM.create_model!(
             energy_problem;
             optimizer=optimizer,
             optimizer_parameters=optimizer_parameters,
             enable_names=false,
+           # model_file_name="Benders_1day_simpl_SP.lp",
             direct_model=false,
             show_log=false,
         )
@@ -167,7 +167,7 @@ function create_subproblem(raw_data, info, optimizer, optimizer_parameters)
             end
         end
 
-        # Second-stage objective = TEM objective minus the first-stage terms
+        # second-stage objective = TEM objective minus the first-stage terms
         # (with x fixed these terms are constants, but removing them gives Q_ω(x̂) directly)
         second_stage_objective = JuMP.objective_function(model)
         for name in FIRST_STAGE_OBJECTIVE_TERMS
@@ -177,18 +177,18 @@ function create_subproblem(raw_data, info, optimizer, optimizer_parameters)
         end
         JuMP.set_objective(model, JuMP.MIN_SENSE, second_stage_objective)
 
-        # Map (asset, milestone_year) => investment variable of this SP
+        # map (asset, milestone_year) => investment variable of this SP
         investment_container = energy_problem.variables[:assets_investment].container
         first_stage_vars = Dict{Tuple{String,Int},JuMP.VariableRef}()
         for row in DuckDB.query(connection, "SELECT id, asset, milestone_year FROM var_assets_investment ORDER BY id")
             first_stage_vars[(String(row.asset), Int(row.milestone_year))] = investment_container[row.id]
         end
 
-        # Flow variables and their indices (from_asset, to_asset, time blocks, ...), to save the flows at the end
+        # flow variables and their indices (from_asset, to_asset, time blocks, ...), to save the flows at the end
         flow_indices = select!(DataFrame(DuckDB.query(connection, "FROM var_flow ORDER BY id")), Not(:solution))
         flow_vars = energy_problem.variables[:flow].container[flow_indices.id]
 
-        # Everything needed is now in `model`: release the TEM tables of this SP
+        # everything needed is now in `model`: release the TEM tables of this SP
         DuckDB.DBInterface.close!(connection)
     end
 
@@ -504,7 +504,6 @@ end
 
 
 # Main
-# FROM HEREEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE
 
 results_df = DataFrame(;
     base_name=String[],
@@ -512,33 +511,33 @@ results_df = DataFrame(;
     hours_per_subproblem=Int[],
     n_scenarios=Int[],
     n_subproblems=Int[],
-    status=String[],
+    status=String[], # if it converged
     n_iterations=Int[],
     best_iteration=Int[],
     lower_bound=Float64[],
     upper_bound=Float64[],
     relative_gap=Float64[],
-    objective_value=Float64[],             # cost at the best point found (re-evaluated at the end)
+    objective_value=Float64[], # cost at the best point found (re-evaluated at the end)
     assets_investment_cost=Float64[],
-    assets_fixed_cost=Float64[],
+    assets_fixed_cost=Float64[], # add the others later if needed
     expected_operational_cost=Float64[],
-    time_to_read=Float64[],                # base data (for the master)
-    time_to_build_subproblems=Float64[],   # read + cluster + TEM build of all SPs
+    time_to_read=Float64[], # base data (for the master)
+    time_to_build_subproblems=Float64[], # read + cluster + TEM build of all SPs
     time_to_build_master=Float64[],
     time_benders_loop=Float64[],
     time_master_total=Float64[],
     time_subproblems_total_elapsed=Float64[],
     time_subproblems_total_solver=Float64[],
-    time_subproblem_mean=Float64[],        # mean elapsed time of one SP solve
+    time_subproblem_mean=Float64[], # mean elapsed time of one SP solve
     time_subproblem_max=Float64[],
-    time_final_evaluation=Float64[],       # re-solve of the SPs at the best point
+    time_final_evaluation=Float64[], # resolve of the SPs at the best point
     time_to_save=Float64[],
     time_total=Float64[],
     master_num_variables=Int[],
     master_num_constraints=Int[],
     n_cuts_total=Int[],
-    subproblem_num_variables=Int[],        # of one SP
-    subproblem_num_constraints=Int[],      # of one SP
+    subproblem_num_variables=Int[],# of one SP
+    subproblem_num_constraints=Int[], # of one SP
     subproblems_num_variables_total=Int[],
     subproblems_num_constraints_total=Int[],
     max_iterations=Int[],
@@ -556,25 +555,29 @@ function main()
         raw_data = create_raw_data_file(input_data_path)   # CSVs read once, copied by every SP
     end
     subproblem_infos = get_subproblem_infos(base_connection; hours_per_subproblem, days_to_include)
+    #subproblem_infos = [merge(first(subproblem_infos), (; probability=1.0))]
+
     n_scenarios = length(unique(info.scenario for info in subproblem_infos))
     @info "$(length(subproblem_infos)) subproblems ($n_scenarios scenarios x days of $hours_per_subproblem h)"
+
+    # FROM HEREEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE
 
     for solver in solvers
         solver_start = time()
         optimizer, subproblem_parameters, master_parameters = get_benders_solver(solver)
 
-        # --- Subproblems -------------------------------------------------------------------------
+        # subproblems
         @info "Building the subproblems with TEM ($solver)"
         subproblems = BendersSubproblem[]
         time_to_build_subproblems = @elapsed for (i, info) in enumerate(subproblem_infos)
             push!(subproblems, create_subproblem(raw_data, info, optimizer, subproblem_parameters))
-            # Quick (incremental, ~0.02 s) garbage collection of the temporary TEM/DuckDB objects of this build,
-            # so they do not pile up between builds (see also step 4 in `create_subproblem`)
+            # garbage collection of the temporary TEM/DuckDB objects of this build,
+            # so they do not pile up between builds LOOK AT THIS 
             GC.gc(false)
             (i % 100 == 0 || i == length(subproblem_infos)) && @info "  built $i / $(length(subproblem_infos)) subproblems"
         end
 
-        # --- Master ------------------------------------------------------------------------------
+        # master
         @info "Building the master problem ($solver)"
         time_to_build_master = @elapsed master = build_master_problem(
             base_connection,
@@ -583,13 +586,13 @@ function main()
             optimizer_parameters=master_parameters,
             theta_lower_bound=theta_lower_bound,
         )
-        # The investment variables of the SPs and of the MP must be the same
+        # check = the investment variables of the SPs and of the MP must be the same
         for subproblem in subproblems
             @assert Set(keys(subproblem.first_stage_vars)) == Set(keys(master.x)) "SP $(subproblem.info.id) and MP have different investment variables"
         end
         master_num_variables = JuMP.num_variables(master.model)
 
-        # --- Benders -----------------------------------------------------------------------------
+        # Benders 
         @info "Running Benders ($solver)"
         result = run_benders!(
             master,
@@ -600,7 +603,9 @@ function main()
         )
         @info "Benders finished: $(result.status) after $(result.n_iterations) iterations, gap = $(round(100 * result.gap; digits=4)) %"
 
-        # --- Final evaluation at the best point (operation of the best investment plan) ------------
+        #JuMP.write_to_file(master.model, "Benders_1day_simpl_MP.lp")
+
+        # Final evaluation at the best point (operation of the best investment plan) which is not necessarily the last one
         @info "Re-solving the subproblems at the best point (iteration $(result.best_iteration))"
         time_final_evaluation = @elapsed for subproblem in subproblems
             solve_subproblem!(subproblem, result.x_best)
@@ -610,33 +615,35 @@ function main()
         expected_operational_cost = sum(sp.info.probability * sp.objective_value for sp in subproblems)
         objective_value = assets_investment_cost + assets_fixed_cost + expected_operational_cost
 
-        # --- Save --------------------------------------------------------------------------------
+        # save --> I cannot just call TEM functions to save as I closed the connections
+        # MODIFY THIS IF YOU HAVE STORAGE AND NEED MORE VARS SAVED AND OBJECTIVE TERMS
         output_folder = joinpath(@__DIR__, "outputs", base_name, string(solver))
         mkpath(output_folder)
         @info "Saving the results in $output_folder"
         time_to_save = @elapsed begin
-            # Convergence history and all the cuts
+            # convergence history and all the cuts
             result.history |> CSV.write(joinpath(output_folder, "iterations.csv"))
             result.cuts |> CSV.write(joinpath(output_folder, "cuts.csv"))
 
-            # Investments (same columns as TEM var_assets_investment, plus the invested MW)
-            investments = DataFrame(;
-                asset=[k[1] for k in sort(collect(keys(result.x_best)))],
-                milestone_year=[k[2] for k in sort(collect(keys(result.x_best)))],
-                solution=[result.x_best[k] for k in sort(collect(keys(result.x_best)))],
+            # investments (same columns as TEM var_assets_investment, plus the invested MW)
+            sorted_keys = sort(collect(keys(result.x_best)))
+            investments = DataFrame(; # builds a table from x_best, whose keys are (asset, year)
+                asset=[k[1] for k in sorted_keys],
+                milestone_year=[k[2] for k in sorted_keys],
+                solution=[result.x_best[k] for k in sorted_keys],
             )
             capacities = DataFrame(DuckDB.query(base_connection, "SELECT asset, capacity FROM asset"))
             investments = leftjoin(investments, capacities; on=:asset)
             investments.invested_capacity = investments.solution .* investments.capacity
-            investments |> CSV.write(joinpath(output_folder, "var_assets_investment.csv"))
+            investments |> CSV.write(joinpath(output_folder, "var_assets_investment.csv")) # similar to how it is done in TEM to save
 
-            # Objective breakdown (same names as TEM obj_breakdown)
+            # objective breakdown (same names as TEM obj_breakdown)
             DataFrame(;
                 name=["assets_investment_cost", "assets_fixed_cost_aggregated_vintage_method", "flows_operational_cost"],
                 value=[assets_investment_cost, assets_fixed_cost, expected_operational_cost],
             ) |> CSV.write(joinpath(output_folder, "obj_breakdown.csv"))
 
-            # Per-subproblem information and flows at the best point
+            # per-subproblem information and flows at the best point
             subproblem_rows = DataFrame()
             flows = DataFrame[]
             for sp in subproblems
@@ -655,7 +662,7 @@ function main()
                     num_variables=JuMP.num_variables(model),
                     num_constraints=JuMP.num_constraints(model; count_variable_in_set_constraints=false),
                 ))
-                # Same columns as TEM var_flow (the SP is solved at the best point, see the final evaluation)
+                # same columns as TEM var_flow (the SP is solved at the best point, see the final evaluation)
                 flow = copy(sp.flow_indices)
                 flow.solution = JuMP.value.(sp.flow_vars)
                 flow.scenario .= sp.info.scenario
@@ -664,11 +671,11 @@ function main()
                 push!(flows, flow)
             end
             subproblem_rows |> CSV.write(joinpath(output_folder, "subproblems.csv"))
-            var_flow = reduce(vcat, flows)
+            var_flow = reduce(vcat, flows) # all flows tables into one
             var_flow |> CSV.write(joinpath(output_folder, "var_flow.csv"))
         end
 
-        # Loss of load (as in run_monolithic_problem.jl, summed over all scenarios)
+        # loss of load (as in run_monolithic_problem.jl, summed over all scenarios)
         flow_ens = filter(row -> row.from_asset == "ens" && row.to_asset == "e_demand", var_flow)
         n_lol_ens = count(>(0.0), flow_ens.solution)
         lol_ens = sum(flow_ens.solution)
@@ -721,7 +728,7 @@ function main()
     end
 
     results_df |> CSV.write("outputs/results_benders.csv"; writeheader=true)
-    rm(raw_data.file; force=true)                           # remove the temporary raw data file
+    rm(raw_data.file; force=true) # remove the temporary raw data file
     @info "Total time: $(round(time() - total_start; digits=2)) s"
 
     return nothing

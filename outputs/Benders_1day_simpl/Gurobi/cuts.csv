@@ -1,0 +1,2 @@
+iteration,subproblem_id,scenario,day,Q,theta_previous_master,violation,constant,coef_x_wind_offshore_2030,coef_x_ccgt_2030,coef_x_ocgt_2030,coef_x_solar_2030,coef_x_wind_2030,coef_x_battery_2030
+1,1,1995,1,468.70139504284276,,,468.70139504284276,-127.42971121146213,-479.03999999999985,-59.832000000000036,-23.164942361854536,-135.02427343595434,-30.0
