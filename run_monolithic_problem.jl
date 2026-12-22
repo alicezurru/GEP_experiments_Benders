@@ -102,9 +102,9 @@ function main()
         water_borrowed = filter(row -> row.from_asset == "water_borrower" && row.to_asset == "hydro_reservoir", var_flow_df)
 
         # count steps with loss of load
-        n_lol_ens = count(row -> row.solution > 0.0, eachrow(flow_ens))
+        n_lol_ens = count(row -> row.solution > 1e-8, eachrow(flow_ens))
         lol_ens = sum(flow_ens.solution)
-        n_lol_smr_ccs = count(row -> row.solution > 0.0, eachrow(flow_smr_ccs))
+        n_lol_smr_ccs = count(row -> row.solution > 1e-8, eachrow(flow_smr_ccs))
         lol_smr_ccs = sum(flow_smr_ccs.solution)
         amount_water_spilled = sum(water_spilled.solution)
         amount_water_borrowed = sum(water_borrowed.solution)       

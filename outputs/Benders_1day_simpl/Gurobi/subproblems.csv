@@ -1,2 +1,2 @@
 subproblem_id,milestone_year,scenario,day,probability,operational_cost,build_time,num_solves,total_elapsed_time,total_solver_time,num_variables,num_constraints
-1,2030,1995,1,1.0,468.70139504284276,18.5209859,2,0.3472367,0.0,222,264
+1,2030,1995,1,1.0,468.70139504284276,3.5989623,2,0.002534,0.0,222,264

@@ -35,9 +35,9 @@ using DataFrames
 
 # Settings
 
-input_data_path = "input_data/simplified/"   # the only data set supported by this master problem for now
-base_name = "Basic_Benders_MulticutDaily"          # name of the output folder (outputs/<base_name>/<solver>/)
-#base_name = "Benders_1day_simpl"
+input_data_path = "input_data/simplified/" # the only data set supported by this master problem for now
+base_name = "Basic_Benders_simpl_3days_3scen" # name of the output folder (outputs/<base_name>/<solver>/)
+# base_name = "Benders_1day_simpl"
 
 solvers = [:Gurobi] # [:HiGHS, :Gurobi]
 
@@ -45,10 +45,14 @@ include("utils/functions.jl")
 
 hours_per_subproblem = 24 # one subproblem = one day of one scenario
 days_to_include = nothing # `nothing` = all days. E.g. 1:5 for a quick debug run (the MP then only sees these days)
-#days_to_include = 1:1
+days_to_include = 1:3
 
 max_iterations = 1000 # stop after this number of Benders iterations
-#max_iterations = 1
+# max_iterations = 1
+# true = after the SPs are solved in each iteration, write the duals of all their constraints (prices, capacity, storage, ...)
+# and of the constraints x == x̂ in outputs/<base_name>/<solver>/duals/, one CSV per constraint type.
+# keep it false for long runs.
+save_duals_every_iteration = true
 relative_gap_tolerance = 1e-4  # stop when (UB - LB) / |UB| <= tolerance
 time_limit_seconds = Inf # stop the Benders loop after this elapsed time (checked once per iteration)
 theta_lower_bound = 0.0 # valid lower bound for θ_ω: all operational costs in the data are ≥ 0 and flows are ≥ 0
@@ -61,6 +65,9 @@ mutable struct BendersSubproblem # each subproblem has this structure, which is 
     first_stage_vars::Dict{Tuple{String,Int},JuMP.VariableRef} # (asset, milestone_year) => investment variable in the SP
     flow_indices::DataFrame # TEM var_flow table (without solution), to save the flows --> id,from_asset,to_asset,milestone_year,rep_period,capacity_coefficient,conversion_coefficient,storage_coefficient,time_block_start,time_block_end,solution
     flow_vars::Vector{JuMP.VariableRef} # flow variables references, in the order of flow_indices
+    constraints::Vector{NamedTuple} # constraints of this SP, to save their duals. One entry per TEM constraint (e.g. balance_consumer), each a NamedTuple: # name = constraint name in the model (Symbol), also used as the name of its CSV file
+    # indices = copy of the TEM cons_* table (id, asset, rep_period, time_block_start, ...), one row per constraint
+    # refs = JuMP references to the constraints, in the same order as the rows of indices
     build_time::Float64 # time to build this subproblem
     # changed every iteration
     objective_value::Float64 # Q_ω(x̂) of the last solve, used for upper bound and cuts
@@ -143,7 +150,7 @@ function create_subproblem(raw_data, info, optimizer, optimizer_parameters)
             exclude_columns=["scenario", "milestone_year", "timestep"],
         )
         layout = TC.ProfilesTableLayout(; year=:milestone_year, cols_to_groupby=[:milestone_year, :scenario])
-        TC.dummy_cluster!(connection; layout=layout)    # 1 representative period = the whole day, weight 1
+        TC.dummy_cluster!(connection; layout=layout)# 1 representative period = the whole day, weight 1
         TEM.populate_with_defaults!(connection)
         DuckDB.query(connection, "UPDATE asset SET use_inter_period_constraints = false") # as in the monolithic problem
         
@@ -154,7 +161,6 @@ function create_subproblem(raw_data, info, optimizer, optimizer_parameters)
             optimizer=optimizer,
             optimizer_parameters=optimizer_parameters,
             enable_names=false,
-           # model_file_name="Benders_1day_simpl_SP.lp",
             direct_model=false,
             show_log=false,
         )
@@ -188,12 +194,34 @@ function create_subproblem(raw_data, info, optimizer, optimizer_parameters)
         flow_indices = select!(DataFrame(DuckDB.query(connection, "FROM var_flow ORDER BY id")), Not(:solution))
         flow_vars = energy_problem.variables[:flow].container[flow_indices.id]
 
+        # constraints and their indices (asset, rep_period, time blocks, ...), to save the duals
+        # done here because the cons_* tables disappear when the connection is closed below (same idea as for the flows)
+        # the same structures are used by TEM in save_solution! to compute the duals
+        constraints = NamedTuple[] 
+        # energy_problem.constraints is a Dict: key => TulipaConstraint. Each TulipaConstraint has the name of its
+        # DuckDB table (table_name), its number of rows (so how many constraints of this type exists for this problem, 0 if not present)
+        # and the names of the JuMP constraints attached to it (constraint_names)
+        for (_, cons) in energy_problem.constraints # the key is not needed (_)
+            cons.num_rows == 0 && continue # constraint type not used by this data (e.g. ramping): nothing to save
+            # all the columns of the cons_* table, ordered by id
+            indices = DataFrame(DuckDB.query(connection, "FROM $(cons.table_name) ORDER BY id"))
+            # TEM creates the constraints with [@constraint(...) for row in indices], so the i-th reference is the row
+            # with id i (TEM's save_solution! relies on this too). Stop if a TEM update breaks it, so duals are not mixed up
+            @assert indices.id == 1:nrow(indices) "Unexpected ids in $(cons.table_name)"
+            "solution" in names(indices) && select!(indices, Not(:solution)) # some tables have an empty solution column: drop it
+            # TEM stores each constraint vector in the model with its name (attach_constraint! does model[name] = container),
+            # so model[name] gives the references
+            for name in cons.constraint_names
+                push!(constraints, (; name, indices, refs=model[name])) 
+            end
+        end
+
         # everything needed is now in `model`: release the TEM tables of this SP
         DuckDB.DBInterface.close!(connection)
     end
 
     return BendersSubproblem(
-        info, model, first_stage_vars, flow_indices, flow_vars, build_time,
+        info, model, first_stage_vars, flow_indices, flow_vars, constraints, build_time, # same order as the fields of the struct
         NaN, Dict{Tuple{String,Int},Float64}(), 0.0, 0.0, 0.0, 0.0, 0,
     )
 end
@@ -211,7 +239,7 @@ function solve_subproblem!(subproblem::BendersSubproblem, x_hat)
     model = subproblem.model
     elapsed_time = @elapsed TEM.solve_model(model) 
     if !JuMP.is_solved_and_feasible(model; dual=true)
-        # With the loss-of-load asset (ens) every SP is feasible for any x,
+        # with the loss-of-load asset (ens) every SP is feasible for any x,
         # so feasibility cuts are not implemented
         error("Subproblem $(subproblem.info) not solved to optimality: $(JuMP.termination_status(model))")
     end
@@ -228,6 +256,78 @@ function solve_subproblem!(subproblem::BendersSubproblem, x_hat)
     subproblem.total_solver_time += subproblem.last_solver_time
     subproblem.num_solves += 1
     return subproblem.objective_value
+end
+
+"""
+    collect_subproblem_duals!(dual_tables, subproblem, iteration)
+
+Adds the duals of the last solve of `subproblem` to `dual_tables` (constraint name => list of DataFrames, one for SP at a certain iter):
+one table per TEM constraint (same columns as the TEM cons_* table + dual), and `fix_first_stage`
+for the duals of the constraints x == x̂ (the subgradient used in the cut).
+"""
+function collect_subproblem_duals!(dual_tables, subproblem::BendersSubproblem, iteration) # ! = it modifies dual_tables
+    info = subproblem.info
+    # columns that identify the iteration and the SP, put at the beginning of every table 
+    sp_columns = (:iteration => iteration, :subproblem_id => info.id, :scenario => info.scenario, :day => info.day)
+
+    # 1. Duals of the TEM constraints (balance_consumer = prices, capacity limits, storage, ...)
+    for c in subproblem.constraints # one constraint type at a time
+        table = copy(c.indices) # copy, so the indices stored in the SP (reused at every iteration) are not modified
+        # dual of each constraint from the last solve, the same function used by TEM in save_solution!
+        table.dual = JuMP.dual.(c.refs) #c.refs is the reference to the specific constraint
+        # inside the SP the hours are 1..24: convert them to the hour of the year, as in var_flow.csv
+        # (only for tables with time blocks; inter-period tables would use period_block_start instead)
+        if hasproperty(table, :time_block_start)
+            table.timestep = table.time_block_start .+ (info.first_timestep - 1)
+        end
+        insertcols!(table, 1, sp_columns...) # put the SP columns first (pos 1) 
+        # get! returns the list of tables of this constraint type, creating an empty one the first time;
+        # push! adds the table of this SP to it
+        push!(get!(dual_tables, c.name, DataFrame[]), table)
+    end
+
+    # 2. Duals of the constraints x == x̂ (subgradient of Q_ω at x̂, the cut coefficients also saved in cuts.csv).
+    # They were computed in solve_subproblem! (JuMP.dual(JuMP.FixRef(var))) and stored in subproblem.gradient
+    keys_x = sort(collect(keys(subproblem.gradient))) # keys (asset, milestone_year), sorted to always have the same order
+    fixing = DataFrame(;
+        asset=first.(keys_x), # first element of each key
+        milestone_year=last.(keys_x), # second element of each key
+        dual=[subproblem.gradient[k] for k in keys_x],
+    )
+    insertcols!(fixing, 1, sp_columns...)
+    push!(get!(dual_tables, :fix_first_stage, DataFrame[]), fixing) # saved as duals/fix_first_stage.csv
+    return nothing
+end
+
+"""
+    write_duals(duals_folder, dual_tables)
+
+Appends the duals of one iteration (all SPs) to duals/<constraint name>.csv, one file per constraint type.
+Each file is opened once per iteration, not once per SP.
+"""
+function write_duals(duals_folder, dual_tables)
+    for (name, tables) in dual_tables # name = constraint name, tables = one DataFrame per SP
+        file = joinpath(duals_folder, "$name.csv")
+        # reduce(vcat, tables) stacks the tables of all SPs into one.
+        # append=isfile(file): the first time the file is created with the header, then the rows are added without header
+        CSV.write(file, reduce(vcat, tables); append=isfile(file))
+    end
+    return nothing
+end
+
+"""
+    subproblem_loss_of_load(subproblem)
+
+Loss of load of the last solve of `subproblem` (flow ens -> e_demand, as in main): the total,
+the number of hours with loss of load and those hours (hour of the year, as in var_flow.csv).
+"""
+function subproblem_loss_of_load(subproblem::BendersSubproblem)
+    flows = subproblem.flow_indices
+    is_lol = (flows.from_asset .== "ens") .& (flows.to_asset .== "e_demand") # true for the rows of the loss-of-load flow
+    values = JuMP.value.(subproblem.flow_vars[is_lol]) # flow_vars is in the same order as the rows of flow_indices
+    hours = flows.time_block_start[is_lol] .+ (subproblem.info.first_timestep - 1) # hour of the day -> hour of the year
+    lol_hours = hours[values .> 1e-8] # hours with loss of load: same threshold as num_loss_of_load_e_demand in results.csv
+    return (; total=sum(values; init=0.0), num_timesteps=length(lol_hours), timesteps=lol_hours)
 end
 
 
@@ -355,16 +455,17 @@ x_column_name(key) = "x_$(key[1])_$(key[2])" # it generates a string representin
 # Benders loop
 
 """
-    run_benders!(master, subproblems; max_iterations, relative_gap_tolerance, time_limit_seconds)
+    run_benders!(master, subproblems; max_iterations, relative_gap_tolerance, time_limit_seconds, duals_folder=nothing)
 
 Iteration k:
 1. solve every SP at x̂ᵏ -> Q_ω(x̂ᵏ), g_ω(x̂ᵏ)
+   (1b. if `duals_folder` is not `nothing`, write the duals of all the SPs there)
 2. UBᵏ = first-stage cost(x̂ᵏ) + Σ p_ω Q_ω(x̂ᵏ), UB = min(UB, UBᵏ)
 3. add one cut per SP to the MP (multi-cut)
 4. solve the MP -> LB = MP objective, x̂ᵏ⁺¹, it always increases
 5. stop if (UB - LB) / |UB| <= tolerance
 """
-function run_benders!(master, subproblems; max_iterations, relative_gap_tolerance, time_limit_seconds)
+function run_benders!(master, subproblems; max_iterations, relative_gap_tolerance, time_limit_seconds, duals_folder=nothing)
     keys_x = keys(master.x)
     x_hat = dummy_initialization(master)
     previous_theta = nothing # θ values of the previous MP solution (to measure the cut violation)
@@ -394,6 +495,36 @@ function run_benders!(master, subproblems; max_iterations, relative_gap_toleranc
         time_subproblems_elapsed += time_sp
         sp_elapsed_times = [sp.last_elapsed_time for sp in subproblems]
         sp_solver_times = [sp.last_solver_time for sp in subproblems]
+
+        # 1a. Loss of load of every SP at x̂ 
+        sp_lol = [subproblem_loss_of_load(sp) for sp in subproblems] # one NamedTuple (total, num_timesteps, timesteps) per SP
+        # weighted as the operational cost: each day of scenario s by the probability of s
+        expected_lol = sum(sp.info.probability * lol.total for (sp, lol) in zip(subproblems, sp_lol))
+
+        # 1b. Duals of the SPs at x̂. Must be done here: the next solve of the SPs overwrites them in the JuMP models
+        time_duals = 0.0 # stays 0 if the duals are not saved, so the history column always exists
+        if !isnothing(duals_folder) # only if save_duals_every_iteration = true
+            time_duals = @elapsed begin
+                # constraint name => one DataFrame per SP
+                dual_tables = Dict{Symbol,Vector{DataFrame}}()
+                for subproblem in subproblems
+                    collect_subproblem_duals!(dual_tables, subproblem, iteration)
+                end
+                # loss of load: one row per SP, written by write_duals as duals/loss_of_load.csv
+                # (iteration is a single value: DataFrame repeats it on every row)
+                dual_tables[:loss_of_load] = [DataFrame(;
+                    iteration=iteration,
+                    subproblem_id=[sp.info.id for sp in subproblems],
+                    scenario=[sp.info.scenario for sp in subproblems],
+                    day=[sp.info.day for sp in subproblems],
+                    probability=[sp.info.probability for sp in subproblems],
+                    loss_of_load_e_demand=[lol.total for lol in sp_lol],
+                    num_timesteps_lol=[lol.num_timesteps for lol in sp_lol],
+                    timesteps_lol=[join(lol.timesteps, ";") for lol in sp_lol], # e.g. "13;14;15" (empty if none)
+                )]
+                write_duals(duals_folder, dual_tables) # append this iteration to the CSV files
+            end
+        end
 
         # 2. Upper bound
         first_stage_cost = evaluate_first_stage_cost(master, x_hat)
@@ -447,6 +578,7 @@ function run_benders!(master, subproblems; max_iterations, relative_gap_toleranc
             "relative_gap" => gap,
             "first_stage_cost_iteration" => first_stage_cost,
             "expected_operational_cost_iteration" => expected_operational_cost,
+            "expected_lol_iteration" => expected_lol, # Σ p_ω · loss of load of SP ω at x̂ (MWh)
             "master_first_stage_cost" => JuMP.value(master.first_stage_cost),
             "master_expected_operational_cost" => JuMP.value(master.expected_operational_cost),
             "time_master" => time_mp,
@@ -455,6 +587,7 @@ function run_benders!(master, subproblems; max_iterations, relative_gap_toleranc
             "time_subproblems_solver_sum" => sum(sp_solver_times),
             "time_subproblem_mean" => sum(sp_elapsed_times) / length(sp_elapsed_times),
             "time_subproblem_max" => maximum(sp_elapsed_times),
+            "time_saving_duals" => time_duals, # included in time_iteration and time_cumulative
             "time_iteration" => time() - iteration_start,
             "time_cumulative" => elapsed,
             "cuts_added" => length(subproblems),
@@ -552,15 +685,13 @@ function main()
     @info "Reading the base data for the master problem"
     time_to_read = @elapsed begin
         base_connection = read_base_data(input_data_path)
-        raw_data = create_raw_data_file(input_data_path)   # CSVs read once, copied by every SP
+        raw_data = create_raw_data_file(input_data_path) # CSVs read once, copied by every SP
     end
     subproblem_infos = get_subproblem_infos(base_connection; hours_per_subproblem, days_to_include)
-    #subproblem_infos = [merge(first(subproblem_infos), (; probability=1.0))]
+    # subproblem_infos = [merge(first(subproblem_infos), (; probability=1.0))]
 
     n_scenarios = length(unique(info.scenario for info in subproblem_infos))
     @info "$(length(subproblem_infos)) subproblems ($n_scenarios scenarios x days of $hours_per_subproblem h)"
-
-    # FROM HEREEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE
 
     for solver in solvers
         solver_start = time()
@@ -592,6 +723,17 @@ function main()
         end
         master_num_variables = JuMP.num_variables(master.model)
 
+        # computed here (before Benders and not in the save part) because the duals are written during the loop
+        output_folder = joinpath(@__DIR__, "outputs", base_name, string(solver))
+        duals_folder = nothing # nothing = run_benders! does not save the duals
+        if save_duals_every_iteration
+            duals_folder = joinpath(output_folder, "duals") # outputs/<base_name>/<solver>/duals
+            # the files are appended to at every iteration: remove those of a previous run with the same base_name
+            # (force=true: no error if the folder does not exist)
+            rm(duals_folder; force=true, recursive=true)
+            mkpath(duals_folder) # create the folder (and its parents if needed)
+        end
+
         # Benders 
         @info "Running Benders ($solver)"
         result = run_benders!(
@@ -600,10 +742,12 @@ function main()
             max_iterations=max_iterations,
             relative_gap_tolerance=relative_gap_tolerance,
             time_limit_seconds=time_limit_seconds,
+            duals_folder=duals_folder, # nothing if save_duals_every_iteration = false
         )
         @info "Benders finished: $(result.status) after $(result.n_iterations) iterations, gap = $(round(100 * result.gap; digits=4)) %"
 
-        #JuMP.write_to_file(master.model, "Benders_1day_simpl_MP.lp")
+        # JuMP.write_to_file(master.model, "Benders_1day_simpl_MP.lp")
+        # JuMP.write_to_file(only(subproblems).model, "Benders_1day_simpl_SP.lp")
 
         # Final evaluation at the best point (operation of the best investment plan) which is not necessarily the last one
         @info "Re-solving the subproblems at the best point (iteration $(result.best_iteration))"
@@ -617,7 +761,6 @@ function main()
 
         # save --> I cannot just call TEM functions to save as I closed the connections
         # MODIFY THIS IF YOU HAVE STORAGE AND NEED MORE VARS SAVED AND OBJECTIVE TERMS
-        output_folder = joinpath(@__DIR__, "outputs", base_name, string(solver))
         mkpath(output_folder)
         @info "Saving the results in $output_folder"
         time_to_save = @elapsed begin
@@ -677,7 +820,7 @@ function main()
 
         # loss of load (as in run_monolithic_problem.jl, summed over all scenarios)
         flow_ens = filter(row -> row.from_asset == "ens" && row.to_asset == "e_demand", var_flow)
-        n_lol_ens = count(>(0.0), flow_ens.solution)
+        n_lol_ens = count(>(1e-8), flow_ens.solution)
         lol_ens = sum(flow_ens.solution)
 
         sp_num_variables = [JuMP.num_variables(sp.model) for sp in subproblems]
