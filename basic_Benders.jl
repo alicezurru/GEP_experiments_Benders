@@ -12,7 +12,8 @@ Basic (multi-cut) Benders decomposition for the 2-stage stochastic problem solve
     SP ω: Q_ω(x̂) = min  operational cost of day d of scenario s   with   x fixed to x̂
           g_ω(x̂)  = dual of the "x == x̂" fixing constraint  (subgradient of Q_ω at x̂)
 
-    - SPs are built and solved by TEM (one EnergyProblem per day and scenario).
+    - SPs are built by TEM once, as one model with every (scenario, day) as a representative period
+      (`build_operational_model`), then split into one JuMP model per (scenario, day) (`split_into_subproblems`).
     - The MP is built in a separate function (`build_master_problem`), so it can be swapped for other problem types.
     - No stabilization (no trust region, level set, in-out, ...). The first point x̂¹ is a dummy initialization.
 =#
@@ -61,14 +62,14 @@ theta_lower_bound = 0.0 # valid lower bound for θ_ω: all operational costs in 
 mutable struct BendersSubproblem # each subproblem has this structure, which is iteratively modified
     # unchanged throughout the process
     info::NamedTuple # id, milestone_year, scenario, day, timesteps, probability (from function get_subproblem_infos)
-    model::JuMP.Model # the JuMP model built by TEM for this (scenario, day) and resolved at every iteration
+    model::JuMP.Model # the JuMP model of this (scenario, day), copied from the TEM model, resolved at every iteration
     first_stage_vars::Dict{Tuple{String,Int},JuMP.VariableRef} # (asset, milestone_year) => investment variable in the SP
     flow_indices::DataFrame # TEM var_flow table (without solution), to save the flows --> id,from_asset,to_asset,milestone_year,rep_period,capacity_coefficient,conversion_coefficient,storage_coefficient,time_block_start,time_block_end,solution
     flow_vars::Vector{JuMP.VariableRef} # flow variables references, in the order of flow_indices
     constraints::Vector{NamedTuple} # constraints of this SP, to save their duals. One entry per TEM constraint (e.g. balance_consumer), each a NamedTuple: # name = constraint name in the model (Symbol), also used as the name of its CSV file
     # indices = copy of the TEM cons_* table (id, asset, rep_period, time_block_start, ...), one row per constraint
     # refs = JuMP references to the constraints, in the same order as the rows of indices
-    build_time::Float64 # time to build this subproblem
+    build_time::Float64 # average time to build one subproblem (time to build all of them / number of SPs)
     # changed every iteration
     objective_value::Float64 # Q_ω(x̂) of the last solve, used for upper bound and cuts
     gradient::Dict{Tuple{String,Int},Float64} # g_ω(x̂) of the last solve (dual of the fixing constraint)
@@ -103,127 +104,230 @@ const UNSUPPORTED_FIRST_STAGE_VARIABLES = [
 
 
 """
-    create_subproblem(raw_data, info, optimizer, optimizer_parameters)
+    build_operational_model(input_data_path; hours_per_subproblem, days_to_include)
 
-Builds the TEM model of one day of one scenario:
-1. copy the raw input tables (the same as the monolithic problem) from `raw_data` (see `create_raw_data_file`),
-   keeping only the profile rows of this scenario and day, renumbered as timesteps 1..24;
-2. let TEM build the model (one representative period of 24 h with weight 1, one scenario with probability 1);
-3. replace the TEM objective by the second-stage (operational) cost only;
-4. keep only the JuMP model (and the variables we need) and close the DuckDB database of the SP.
-The investment variables stay in the model: they are fixed to x̂ before each solve.
+One TEM model where every (milestone_year, scenario, day) is its own representative period of
+`hours_per_subproblem` hours with weight 1 (as in run_monolithic_problem_per_day.jl).
+It is never solved: `split_into_subproblems` copies it into one JuMP model per SP.
+Building it once is much faster than building every SP with TEM 
+"""
+function build_operational_model(input_data_path; hours_per_subproblem, days_to_include)
+    connection = DuckDB.DBInterface.connect(DuckDB.DB)
+    TIO.read_csv_folder(connection, input_data_path)
+    TC.transform_wide_to_long!(
+        connection,
+        "profiles_wide",
+        "profiles";
+        exclude_columns=["scenario", "milestone_year", "timestep"],
+    )
+    layout = TC.ProfilesTableLayout(; year=:milestone_year, cols_to_groupby=[:milestone_year, :scenario])
+    rep_periods = cluster_per_day!(connection; layout, hours_per_period=hours_per_subproblem, days_to_include)
+    TEM.populate_with_defaults!(connection)
+    inter_period_assets = [String(row.asset) for row in DuckDB.query(connection, "SELECT asset FROM asset WHERE use_inter_period_constraints")]
+    if !isempty(inter_period_assets)
+        error("Assets with use_inter_period_constraints = true are not treated: $(join(inter_period_assets, ", "))")
+    end
+    # DuckDB.query(connection, "UPDATE asset SET use_inter_period_constraints = false") # as in the monolithic problem: nothing links the days
+
+    energy_problem = TEM.EnergyProblem(connection; show_log=false)
+    # default optimizer (HiGHS): this model is only copied, never solved
+    TEM.create_model!(energy_problem; enable_names=false, direct_model=false, show_log=false)
+    return energy_problem, rep_periods
+end
+
+# row numbers of `table` for each representative period (rep_period => numbers of its rows), to split the TEM tables by SP
+function rows_by_rep_period(table) 
+    rows = Dict{Int,Vector{Int}}()
+    for (i, rp) in enumerate(table.rep_period)
+        push!(get!(rows, Int(rp), Int[]), i)
+    end
+    return rows # the result is a dictionary from each representative period to the numbers of the rows that belong to it
+# need this because in split_into_subproblems, each subproblem needs only its own rows of var_flow and of each cons_* table, to save its flows and duals
+end
+# Without the helper, each subproblem would have to scan the whole table, for example flow_table[flow_table.rep_period .== rp, :]
 
 """
-function create_subproblem(raw_data, info, optimizer, optimizer_parameters)
-    # local model, first_stage_vars, flow_indices, flow_vars
-    build_time = @elapsed begin
-        # Each SP needs its own database, because TEM creates its tables in it
-        connection = DuckDB.DBInterface.connect(DuckDB.DB)
-        DuckDB.query(connection, "ATTACH '$(replace(raw_data.file, "'" => "''"))' AS raw (READ_ONLY)")
-        for table in raw_data.tables
-            if table == "profiles_wide"
-                # Only this scenario and day, with the timesteps renumbered from 1
-                DuckDB.query(
-                    connection,
-                    "CREATE TABLE profiles_wide AS
-                    SELECT * REPLACE (timestep - $(info.first_timestep - 1) AS timestep)
-                    FROM raw.profiles_wide
-                    WHERE milestone_year = $(info.milestone_year)
-                        AND scenario = $(info.scenario)
-                        AND timestep BETWEEN $(info.first_timestep) AND $(info.last_timestep)",
-                )
-            elseif table == "stochastic_scenario"
-                # Not copied: the scenario probability is applied in the master (weight of θ_ω), so inside
-                # the SP TEM must see a single scenario with probability 1 (its default when the table is missing)
-                continue
-            else
-                DuckDB.query(connection, "CREATE TABLE $table AS FROM raw.$table")
-            end
+    split_into_subproblems(energy_problem, rep_periods, subproblem_infos, optimizer, optimizer_parameters)
+
+Copies the TEM model of `build_operational_model` into one JuMP model per representative period (= per SP):
+- every variable goes to the SP of its representative period (`rep_period` column of its TEM var_* table);
+- every constraint goes to the SP of its variables (error if it has variables of two periods: the days would be linked);
+- the investments x are first stage: each SP gets its own copy, fixed to x̂ before each solve;
+- the objective without the first-stage terms is split by period and divided by the scenario probability,
+  because TEM weights each scenario by its probability and here the master does it (p_ω θ_ω).
+It does not look at what the constraints are, so it works for any input tables.
+"""
+function split_into_subproblems(energy_problem, rep_periods, subproblem_infos, optimizer, optimizer_parameters)
+    connection = energy_problem.db_connection
+    full_model = energy_problem.model
+    variables = energy_problem.variables
+
+    # Check that the only first-stage variables are the asset investments (the ones in the master)
+    for name in UNSUPPORTED_FIRST_STAGE_VARIABLES
+        if haskey(variables, name) && !isempty(variables[name].container)
+            error("The data creates first-stage variables :$name, which are not in the master problem yet")
         end
-        DuckDB.query(connection, "DETACH raw")
-
-        # same pre-processing as the monolithic problem
-        TC.transform_wide_to_long!(
-            connection,
-            "profiles_wide",
-            "profiles";
-            exclude_columns=["scenario", "milestone_year", "timestep"],
-        )
-        layout = TC.ProfilesTableLayout(; year=:milestone_year, cols_to_groupby=[:milestone_year, :scenario])
-        TC.dummy_cluster!(connection; layout=layout)# 1 representative period = the whole day, weight 1
-        TEM.populate_with_defaults!(connection)
-        DuckDB.query(connection, "UPDATE asset SET use_inter_period_constraints = false") # as in the monolithic problem
-        
-        # let TEM build the model
-        energy_problem = TEM.EnergyProblem(connection; show_log=false)
-        TEM.create_model!(
-            energy_problem;
-            optimizer=optimizer,
-            optimizer_parameters=optimizer_parameters,
-            enable_names=false,
-            direct_model=false,
-            show_log=false,
-        )
-        model = energy_problem.model
-
-        # Check that the only first-stage variables are the asset investments (the ones in the master)
-        for name in UNSUPPORTED_FIRST_STAGE_VARIABLES
-            if haskey(energy_problem.variables, name) && !isempty(energy_problem.variables[name].container)
-                error("The data creates first-stage variables :$name, which are not in the master problem yet")
-            end
-        end
-
-        # second-stage objective = TEM objective minus the first-stage terms
-        # (with x fixed these terms are constants, but removing them gives Q_ω(x̂) directly)
-        second_stage_objective = JuMP.objective_function(model)
-        for name in FIRST_STAGE_OBJECTIVE_TERMS
-            if haskey(model, name)
-                second_stage_objective -= model[name]
-            end
-        end
-        JuMP.set_objective(model, JuMP.MIN_SENSE, second_stage_objective)
-
-        # map (asset, milestone_year) => investment variable of this SP
-        investment_container = energy_problem.variables[:assets_investment].container
-        first_stage_vars = Dict{Tuple{String,Int},JuMP.VariableRef}()
-        for row in DuckDB.query(connection, "SELECT id, asset, milestone_year FROM var_assets_investment ORDER BY id")
-            first_stage_vars[(String(row.asset), Int(row.milestone_year))] = investment_container[row.id]
-        end
-
-        # flow variables and their indices (from_asset, to_asset, time blocks, ...), to save the flows at the end
-        flow_indices = select!(DataFrame(DuckDB.query(connection, "FROM var_flow ORDER BY id")), Not(:solution))
-        flow_vars = energy_problem.variables[:flow].container[flow_indices.id]
-
-        # constraints and their indices (asset, rep_period, time blocks, ...), to save the duals
-        # done here because the cons_* tables disappear when the connection is closed below (same idea as for the flows)
-        # the same structures are used by TEM in save_solution! to compute the duals
-        constraints = NamedTuple[] 
-        # energy_problem.constraints is a Dict: key => TulipaConstraint. Each TulipaConstraint has the name of its
-        # DuckDB table (table_name), its number of rows (so how many constraints of this type exists for this problem, 0 if not present)
-        # and the names of the JuMP constraints attached to it (constraint_names)
-        for (_, cons) in energy_problem.constraints # the key is not needed (_)
-            cons.num_rows == 0 && continue # constraint type not used by this data (e.g. ramping): nothing to save
-            # all the columns of the cons_* table, ordered by id
-            indices = DataFrame(DuckDB.query(connection, "FROM $(cons.table_name) ORDER BY id"))
-            # TEM creates the constraints with [@constraint(...) for row in indices], so the i-th reference is the row
-            # with id i (TEM's save_solution! relies on this too). Stop if a TEM update breaks it, so duals are not mixed up
-            @assert indices.id == 1:nrow(indices) "Unexpected ids in $(cons.table_name)"
-            "solution" in names(indices) && select!(indices, Not(:solution)) # some tables have an empty solution column: drop it
-            # TEM stores each constraint vector in the model with its name (attach_constraint! does model[name] = container),
-            # so model[name] gives the references
-            for name in cons.constraint_names
-                push!(constraints, (; name, indices, refs=model[name])) 
-            end
-        end
-
-        # everything needed is now in `model`: release the TEM tables of this SP
-        DuckDB.DBInterface.close!(connection)
     end
 
-    return BendersSubproblem(
-        info, model, first_stage_vars, flow_indices, flow_vars, constraints, build_time, # same order as the fields of the struct
-        NaN, Dict{Tuple{String,Int},Float64}(), 0.0, 0.0, 0.0, 0.0, 0,
+    # 1. first-stage variables of the full model: (asset, milestone_year) => investment variable
+    x_full = Dict{Tuple{String,Int},JuMP.VariableRef}(
+        (String(row.asset), Int(row.milestone_year)) => variables[:assets_investment].container[row.id]
+        for row in DuckDB.query(connection, "SELECT id, asset, milestone_year FROM var_assets_investment")
     )
+    is_first_stage = Set(values(x_full)) # all first stage variables
+
+    # 2. representative period of every other variable, from the rep_period column of its TEM table
+    rp_of_variable = Dict{JuMP.VariableRef,Int}()
+    for (name, var) in variables
+        (name == :assets_investment || isempty(var.container)) && continue # skip if first stage or not variables present of that type
+        table = DataFrame(DuckDB.query(connection, "FROM $(var.table_name) ORDER BY id"))
+        hasproperty(table, :rep_period) || error("Variables :$name have no representative period: they would link the subproblems")
+        for row in eachrow(table)
+            rp_of_variable[var.container[row.id]] = Int(row.rep_period)
+        end
+    end
+    @assert length(rp_of_variable) + length(is_first_stage) == JuMP.num_variables(full_model) "Some variables are not in a TEM var_* table"
+
+    # 3. one empty model per SP, with its own copy of x (continuous and without bounds: it is fixed to x̂ before every solve)
+    rp_of_info = Dict(
+        (Int(row.milestone_year), Int(row.scenario), Int(row.day)) => Int(row.rep_period) for row in eachrow(rep_periods)
+    ) 
+    # this maps (year, scenario, day) to the representative period, for example (2030, 1995, 2) => 2
+
+    # probabilities used by TEM in the objective (its stochastic_scenario table, created with 1/n if not in the input)
+    tem_probability = Dict(Int(row.scenario) => Float64(row.probability) for row in DuckDB.query(connection, "FROM stochastic_scenario"))
+    blocks = Dict{Int,NamedTuple}() # rep_period => (; info, model, x_copy, probability), this maps each period to everything about its subproblem while it's being built
+    for info in subproblem_infos
+        rp = rp_of_info[(info.milestone_year, info.scenario, info.day)]
+        probability = tem_probability[info.scenario]
+        @assert isapprox(probability, info.probability) "Scenario $(info.scenario): TEM and master use different probabilities"
+        model = JuMP.Model(JuMP.optimizer_with_attributes(optimizer, optimizer_parameters...))
+        JuMP.set_string_names_on_creation(model, false)
+        x_copy = Dict(v => JuMP.@variable(model) for v in is_first_stage) # variable of the full model => its copy in this SP
+        blocks[rp] = (; info, model, x_copy, probability)
+    end
+
+    # 4. operational variables, in the order of the full model, with their bounds and integrality, this maps each full-model variable to its copy
+    new_variable = Dict{JuMP.VariableRef,JuMP.VariableRef}() # variable of the full model => its copy in its SP
+    for v in JuMP.all_variables(full_model) # using the model's order rather than the dictionary's keeps the variable order inside each subproblem fixed from run to run
+        v in is_first_stage && continue # skip if first stage var
+        new = JuMP.@variable(blocks[rp_of_variable[v]].model) # this creates a new variable in the subproblem of v's period
+        JuMP.is_fixed(v) && JuMP.fix(new, JuMP.fix_value(v))
+        JuMP.has_lower_bound(v) && JuMP.set_lower_bound(new, JuMP.lower_bound(v))
+        JuMP.has_upper_bound(v) && JuMP.set_upper_bound(new, JuMP.upper_bound(v))
+        JuMP.is_binary(v) && JuMP.set_binary(new)
+        JuMP.is_integer(v) && JuMP.set_integer(new)
+        new_variable[v] = new
+    end
+
+    # 5. copy the constraints, each one to the SP of its operational variables
+    new_constraint = Dict{JuMP.ConstraintRef,JuMP.ConstraintRef}() # constraint of the full model => its copy, to save the duals
+    for (F, S) in JuMP.list_of_constraint_types(full_model)
+        if F == JuMP.VariableRef # bounds and integrality, already copied with the variables
+            # JuMP.MOI = MathOptInterface, the layer under JuMP: these are the sets of "variable in set" constraints
+            S in (
+                JuMP.MOI.GreaterThan{Float64},
+                JuMP.MOI.LessThan{Float64},
+                JuMP.MOI.EqualTo{Float64},
+                JuMP.MOI.ZeroOne,
+                JuMP.MOI.Integer,
+            ) ||
+                error("Variable bounds of type $S are not supported by the split") # check that we do not have weird constraint types
+            continue # skip as already treated
+        end
+        F == JuMP.AffExpr || error("Constraints $F-in-$S are not supported by the split") # the code only supports affine constraints
+        for con in JuMP.all_constraints(full_model, F, S) # all constraints of this type
+            object = JuMP.constraint_object(con)
+            rp = nothing # representative period of the constraint
+            for v in keys(object.func.terms) # func.terms is a dictionary that links a var to its coefficient of the constraint, so we loop over every var of the constraint
+                v in is_first_stage && continue # first stage var appear in cons associated with many RPs
+                rp_v = rp_of_variable[v]
+                isnothing(rp) || rp == rp_v || error("A constraint links the representative periods $rp and $rp_v") # check that there are no inter-period cons
+                rp = rp_v
+            end
+            if isnothing(rp) # no 2nd stage var was found
+                any(in(is_first_stage), keys(object.func.terms)) && # if there is at least one first stage var
+                    error("A constraint has only first-stage variables: it belongs in the master problem, which does not have it yet")
+                continue # no variables at all
+            end
+            # let's rebuild the constraint:
+            block = blocks[rp]
+            func = JuMP.AffExpr(object.func.constant) # starts a new expression containing only the constant from the constraint of the full model
+            for (v, coef) in object.func.terms
+                JuMP.add_to_expression!(func, coef, v in is_first_stage ? block.x_copy[v] : new_variable[v])
+            end
+            new_constraint[con] = JuMP.add_constraint(block.model, JuMP.ScalarConstraint(func, object.set))
+        end
+    end
+
+    # 6. objective: TEM objective minus the first-stage terms, split by period, without the scenario probability
+    objective = JuMP.objective_function(full_model)
+    for name in FIRST_STAGE_OBJECTIVE_TERMS
+        haskey(full_model, name) && (objective -= full_model[name])
+    end
+    abs(objective.constant) <= 1e-10 || error("The operational objective has a constant that belongs to no subproblem")
+    objective_of = Dict(rp => JuMP.AffExpr(0.0) for rp in keys(blocks))
+    for (v, coef) in objective.terms
+        if v in is_first_stage
+            abs(coef) <= 1e-10 || error("A first-stage variable is left in the operational objective")
+            continue
+        end
+        rp = rp_of_variable[v]
+        JuMP.add_to_expression!(objective_of[rp], coef / blocks[rp].probability, new_variable[v]) # the probability is considered later with the master
+    end
+    for (rp, block) in blocks
+        JuMP.set_objective(block.model, JuMP.MIN_SENSE, objective_of[rp])
+    end
+
+    # 7. flows and TEM constraint tables of each SP, to save the flows and the duals (this step prepares what subproblem_loss_of_load, collect_subproblem_duals! and the final saving need)
+    flow_table = select!(DataFrame(DuckDB.query(connection, "FROM var_flow ORDER BY id")), Not(:solution))
+    flow_rows = rows_by_rep_period(flow_table)
+    # energy_problem.constraints is a Dict: key => TulipaConstraint. Each TulipaConstraint has the name of its
+    # DuckDB table (table_name), its number of rows (so how many constraints of this type exists for this problem) and the names of the JuMP constraints attached to it (constraint_names)
+    constraint_tables = NamedTuple[] # for each constraint, I save the JuMP name, the TEM table, a dictionary that says the rows of the constraints of each RP, references for that constraint
+    for (_, cons) in energy_problem.constraints
+        cons.num_rows == 0 && continue # constraint type not used by this data: nothing to save
+        indices = DataFrame(DuckDB.query(connection, "FROM $(cons.table_name) ORDER BY id"))
+        # TEM creates the constraints with [@constraint(...) for row in indices], so the i-th reference is the row with id i
+        @assert indices.id == 1:nrow(indices) "Unexpected ids in $(cons.table_name)"
+        "solution" in names(indices) && select!(indices, Not(:solution)) # it drops the empty solution column if there is one
+        if !hasproperty(indices, :rep_period)
+            @warn "$(cons.table_name) has no rep_period column: its duals are not saved"
+            continue
+        end
+        rows = rows_by_rep_period(indices)
+        for name in cons.constraint_names
+            push!(constraint_tables, (; name, indices, rows, refs=full_model[name])) # full_model[name] = references of the constraints in the full model
+        end
+    end
+
+    subproblems = BendersSubproblem[]
+    for info in subproblem_infos # for each SP
+        rp = rp_of_info[(info.milestone_year, info.scenario, info.day)] # the rp number
+        block = blocks[rp]
+        flow_indices = flow_table[get(flow_rows, rp, Int[]), :] # the rows of var_flow that belong to rp, and all columns
+        flow_vars = [new_variable[v] for v in variables[:flow].container[flow_indices.id]] # subproblem's variable for each of those rows
+        constraints = NamedTuple[]
+        for c in constraint_tables # take one constraint table that covers all days and cut out the part for one subproblem's day
+            day_rows = get(c.rows, rp, Int[]) # rows of this table that belong to this day (empty list if none)
+            ids = Int[] # rows of this day whose constraint was copied into the SP
+            refs = JuMP.ConstraintRef[] # the copied constraints, in the same order as ids
+            for id in day_rows
+                full_constraint = c.refs[id] # constraint of the full model in row id
+                if haskey(new_constraint, full_constraint) # constraints without variables were not copied: skip them
+                    push!(ids, id)
+                    push!(refs, new_constraint[full_constraint]) # its copy in this SP
+                end
+            end
+            push!(constraints, (; name=c.name, indices=c.indices[ids, :], refs=refs))
+        end
+        first_stage_vars = Dict(key => block.x_copy[v] for (key, v) in x_full)
+        push!(subproblems, BendersSubproblem(
+            info, block.model, first_stage_vars, flow_indices, flow_vars, constraints, 0.0, # build_time is set in main
+            NaN, Dict{Tuple{String,Int},Float64}(), 0.0, 0.0, 0.0, 0.0, 0,
+        ))
+    end
+    return subproblems
 end
 
 """
@@ -655,7 +759,7 @@ results_df = DataFrame(;
     assets_fixed_cost=Float64[], # add the others later if needed
     expected_operational_cost=Float64[],
     time_to_read=Float64[], # base data (for the master)
-    time_to_build_subproblems=Float64[], # read + cluster + TEM build of all SPs
+    time_to_build_subproblems=Float64[], # TEM build of the full model + split into the SPs
     time_to_build_master=Float64[],
     time_benders_loop=Float64[],
     time_master_total=Float64[],
@@ -683,10 +787,7 @@ function main()
     total_start = time()
 
     @info "Reading the base data for the master problem"
-    time_to_read = @elapsed begin
-        base_connection = read_base_data(input_data_path)
-        raw_data = create_raw_data_file(input_data_path) # CSVs read once, copied by every SP
-    end
+    time_to_read = @elapsed base_connection = read_base_data(input_data_path)
     subproblem_infos = get_subproblem_infos(base_connection; hours_per_subproblem, days_to_include)
     # subproblem_infos = [merge(first(subproblem_infos), (; probability=1.0))]
 
@@ -712,14 +813,20 @@ function main()
         end
 
         # subproblems
-        @info "Building the subproblems with TEM ($solver)"
-        subproblems = BendersSubproblem[]
-        time_to_build_subproblems = @elapsed for (i, info) in enumerate(subproblem_infos)
-            push!(subproblems, create_subproblem(raw_data, info, optimizer, subproblem_parameters))
-            # garbage collection of the temporary TEM/DuckDB objects of this build,
-            # so they do not pile up between builds LOOK AT THIS 
-            GC.gc(false)
-            (i % 100 == 0 || i == length(subproblem_infos)) && @info "  built $i / $(length(subproblem_infos)) subproblems"
+        @info "Building the subproblems: one TEM model with all the days, split into one model per day ($solver)"
+        # 1. TEM builds one model with every (scenario, day) as a representative period
+        time_tem_build = @elapsed energy_problem, rep_periods =
+            build_operational_model(input_data_path; hours_per_subproblem, days_to_include)
+        # 2. it is copied into one JuMP model per (scenario, day)
+        time_split = @elapsed subproblems =
+            split_into_subproblems(energy_problem, rep_periods, subproblem_infos, optimizer, subproblem_parameters)
+        # the full model is no longer needed: close its database and release it
+        DuckDB.DBInterface.close!(energy_problem.db_connection)
+        energy_problem = nothing
+        time_to_build_subproblems = time_tem_build + time_split
+        @info "  TEM build: $(round(time_tem_build; digits=2)) s, split: $(round(time_split; digits=2)) s"
+        for sp in subproblems
+            sp.build_time = time_to_build_subproblems / length(subproblems)
         end
 
         # master
@@ -874,7 +981,6 @@ function main()
     end
 
     results_df |> CSV.write("outputs/results_benders.csv"; writeheader=true)
-    rm(raw_data.file; force=true) # remove the temporary raw data file
     @info "Total time: $(round(time() - total_start; digits=2)) s"
 
     return nothing

@@ -120,6 +120,68 @@ function create_raw_data_file(input_data_path) # reads the input CSV files ONCE 
 end # it was not enough to just close the connection after reading, as it did not release the database object that holds the file, but it is done later at the following garbage collector
 
 
+"""
+    cluster_per_day!(connection; layout, hours_per_period, days_to_include)
+
+Used instead of `TC.dummy_cluster!`. It writes the same 4 tables as the TulipaClustering functions
+(profiles_rep_periods, rep_periods_mapping, rep_periods_data, timeframe_data), but with
+one representative period per (milestone_year, scenario, day) and weight 1, so no clustering is done.
+- only the days in `days_to_include` are kept (`nothing` = all days), in chronological order;
+- the days kept are the periods 1, 2, ... of the timeframe;
+- each scenario has its own representative periods (as with TC: profiles_rep_periods has no scenario
+  column, so two scenarios cannot share a representative period).
+
+Returns the table rep_period => (milestone_year, scenario, period, day), to read the results
+(e.g. var_flow.csv has the rep_period, this table says which day of the year it is).
+"""
+function cluster_per_day!(connection; layout, hours_per_period, days_to_include)
+    profiles = DataFrame(DuckDB.query(connection, "FROM profiles")) # long table made by TC.transform_wide_to_long!
+
+    # TC function: timestep 1..8760 -> period (the day) and timestep 1..24 within that day
+    TC.split_into_periods!(profiles; period_duration=hours_per_period, layout)
+    rename!(profiles, layout.period => :day)
+
+    # keep only the selected days
+    all_days = sort(unique(profiles.day))
+    days = isnothing(days_to_include) ? all_days : sort(unique(collect(days_to_include)))
+    @assert issubset(days, all_days) "days_to_include must be within 1..$(maximum(all_days))"
+    filter!(:day => in(Set(days)), profiles) # keeping only the days we want
+
+    # one representative period per (milestone_year, scenario, day), numbered in this order
+    rep_periods = sort!(unique(profiles[:, [:milestone_year, :scenario, :day]])) # all combinations of year, scenario, day
+    rep_periods.rep_period = 1:nrow(rep_periods) # each row gets a RP
+    position_of_day = Dict(day => i for (i, day) in enumerate(days)) # day -> 1, 2, ... among the selected days
+    rep_periods.period = [position_of_day[day] for day in rep_periods.day] # if I did not give them ordered
+
+    # the 4 tables, with the same columns as those written by TC
+    profiles_rep_periods = select(
+        innerjoin(profiles, rep_periods; on=[:milestone_year, :scenario, :day]), # basically I am adding the RP number to each day
+        :rep_period, :timestep, :milestone_year, :scenario, :profile_name, :value,
+    )
+    rep_periods_mapping = select(rep_periods, :milestone_year, :scenario, :period, :rep_period)
+    rep_periods_mapping.weight = fill(1.0, nrow(rep_periods_mapping)) # each day counts once
+    rep_periods_data = select(rep_periods, :milestone_year, :rep_period)
+    rep_periods_data.num_timesteps = fill(hours_per_period, nrow(rep_periods_data))
+    rep_periods_data.resolution = fill(1.0, nrow(rep_periods_data))
+    timeframe_data = unique(select(rep_periods, :milestone_year, :period))
+    timeframe_data.num_timesteps = fill(hours_per_period, nrow(timeframe_data))
+
+    # write them in the database, as TC does (register the DataFrame as a view, copy it into a table)
+    for (table_name, df) in (
+        "profiles_rep_periods" => profiles_rep_periods,
+        "rep_periods_mapping" => rep_periods_mapping,
+        "rep_periods_data" => rep_periods_data,
+        "timeframe_data" => timeframe_data,
+    )
+        DuckDB.register_data_frame(connection, df, "t_$table_name")
+        DuckDB.query(connection, "CREATE OR REPLACE TABLE $table_name AS FROM t_$table_name")
+        DuckDB.query(connection, "DROP VIEW t_$table_name")
+    end
+
+    return select(rep_periods, :rep_period, :milestone_year, :scenario, :period, :day)
+end
+
+
 
 
 
