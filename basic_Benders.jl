@@ -36,7 +36,7 @@ using DataFrames
 # Settings
 
 input_data_path = "input_data/simplified/" # the only data set supported by this master problem for now
-base_name = "Basic_Benders_simpl_3days_3scen" # name of the output folder (outputs/<base_name>/<solver>/)
+base_name = "Basic_Benders_simpl_365days_3scen" # name of the output folder (outputs/<base_name>/<solver>/)
 # base_name = "Benders_1day_simpl"
 
 solvers = [:Gurobi] # [:HiGHS, :Gurobi]
@@ -45,7 +45,7 @@ include("utils/functions.jl")
 
 hours_per_subproblem = 24 # one subproblem = one day of one scenario
 days_to_include = nothing # `nothing` = all days. E.g. 1:5 for a quick debug run (the MP then only sees these days)
-days_to_include = 1:3
+#days_to_include = 1:3
 
 max_iterations = 1000 # stop after this number of Benders iterations
 # max_iterations = 1
@@ -697,6 +697,20 @@ function main()
         solver_start = time()
         optimizer, subproblem_parameters, master_parameters = get_benders_solver(solver)
 
+        # computed here (before building the SPs and not in the save part) because the duals are written during the loop,
+        # and so that a problem with the output folder stops the run before the long build of the subproblems
+        output_folder = joinpath(@__DIR__, "outputs", base_name, string(solver))
+        duals_folder = nothing # nothing = run_benders! does not save the duals
+        if save_duals_every_iteration
+            duals_folder = joinpath(output_folder, "duals") # outputs/<base_name>/<solver>/duals
+            mkpath(duals_folder) # create the folder (and its parents) if needed
+            # the files are appended to at every iteration: remove those of a previous run with the same base_name.
+            # only the files are removed, not the folder: on OneDrive the folder can be locked by the sync (EACCES)
+            for file in readdir(duals_folder; join=true)
+                rm(file; force=true)
+            end
+        end
+
         # subproblems
         @info "Building the subproblems with TEM ($solver)"
         subproblems = BendersSubproblem[]
@@ -723,18 +737,7 @@ function main()
         end
         master_num_variables = JuMP.num_variables(master.model)
 
-        # computed here (before Benders and not in the save part) because the duals are written during the loop
-        output_folder = joinpath(@__DIR__, "outputs", base_name, string(solver))
-        duals_folder = nothing # nothing = run_benders! does not save the duals
-        if save_duals_every_iteration
-            duals_folder = joinpath(output_folder, "duals") # outputs/<base_name>/<solver>/duals
-            # the files are appended to at every iteration: remove those of a previous run with the same base_name
-            # (force=true: no error if the folder does not exist)
-            rm(duals_folder; force=true, recursive=true)
-            mkpath(duals_folder) # create the folder (and its parents if needed)
-        end
-
-        # Benders 
+        # Benders
         @info "Running Benders ($solver)"
         result = run_benders!(
             master,

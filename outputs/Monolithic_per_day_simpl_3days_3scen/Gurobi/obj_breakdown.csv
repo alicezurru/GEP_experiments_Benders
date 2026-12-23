@@ -1,0 +1,11 @@
+name,value
+assets_investment_cost,92.9142185998532
+assets_fixed_cost_compact_vintage_method,0.0
+assets_fixed_cost_aggregated_vintage_method,11.736168370946253
+storage_assets_energy_investment_cost,0.0
+storage_assets_energy_fixed_cost,0.0
+flows_investment_cost,0.0
+flows_fixed_cost,0.0
+flows_operational_cost,5.1373848209512945
+vintage_flows_operational_cost,0.0
+units_on_operational_cost,0.0

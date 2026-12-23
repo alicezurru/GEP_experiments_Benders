@@ -1,0 +1,7 @@
+id,asset,milestone_year,investment_integer,capacity,investment_min_limit,investment_max_limit,solution
+1,ccgt,2030,false,0.8,0.0,,0.0
+2,wind,2030,false,0.4,0.0,,0.0
+3,solar,2030,false,0.5,0.0,,0.0
+4,ocgt,2030,false,0.1,0.0,,9.510591183785522
+5,wind_offshore,2030,false,0.4,0.0,,0.0
+6,battery,2030,false,0.05,0.0,,1.331647515988168

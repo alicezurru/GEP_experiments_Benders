@@ -1,0 +1,2 @@
+base_name,rp,solver,time_to_cluster,time_to_read,time_to_create,time_to_solve,time_to_save,objective_value,termination_status,num_constraints,num_variables,num_loss_of_load_e_demand,loss_of_load_e_demand,num_loss_of_load_h2_demand,loss_of_load_h2_demand,spillage,water_borrowed
+Monolithic_per_day_simpl_365days_3scen,1095,Gurobi,0.2357409,1.5358162,6.5692749,9.0674285,1.2178961,485.8958470921943,OPTIMAL,289080,236526,4,0.5263633728239546,0,0.0,0.0,0.0
